@@ -101,7 +101,7 @@ MindSpeed     ``26.2.0_core_r0.18.0``                 Megatron-LM 在昇腾 NPU 
 .. note::
 
    MegatronAdaptor 使用 ``26.2.0_core_r0.18.0``。
-   MindSpeed-Bridge 使用 ``26.2.0_v0.5.0``。
+   MindSpeed-Bridge 使用 ``26.3.0_v0.5.0``。
    TransformerEngineNPU 使用 ``26.2.0_release_v2.17``。
    MindSpeed-Ops 使用 ``26.2.0``。
 
