@@ -85,14 +85,18 @@ def _observed_server_class():
             return params
 
         async def generate(self, *args, **kwargs):
-            if self._disaggregation_role == "decode":
-                params = kwargs.get("kv_transfer_params") or {}
-                assert params.get("do_remote_prefill") is True
-                assert params.get("do_remote_decode") is False
-                assert params.get("remote_block_ids")
+            if self._disaggregation_role != "decode":
+                return await super().generate(*args, **kwargs)
+            params = kwargs.get("kv_transfer_params") or {}
+            assert params.get("do_remote_prefill") is True
+            assert params.get("do_remote_decode") is False
+            blocks = params["remote_block_ids"]
+            assert blocks
+            # A flat table holds block IDs; grouped tables report IDs per KV cache group.
+            block_count = max(map(len, blocks)) if isinstance(blocks[0], list | tuple) else len(blocks)
             output = await super().generate(*args, **kwargs)
-            if self._disaggregation_role == "decode":
-                output.extra_fields["st_decode_engine_id"] = self._disaggregation_kv_transfer_config["engine_id"]
+            output.extra_fields["st_decode_engine_id"] = self._disaggregation_kv_transfer_config["engine_id"]
+            output.extra_fields["st_remote_blocks"] = block_count
             return output
 
         def st_engine_identity(self):
@@ -103,8 +107,8 @@ def _observed_server_class():
 
 @pytest.mark.parametrize(
     "n_prefill,n_decode,prefill_tp,decode_tp",
-    [(1, 1, 1, 1), (2, 2, 2, 2), (1, 2, 2, 1)],
-    ids=["1p1d-tp1", "2p2d-tp2", "1p2d-ptp2-dtp1"],
+    [(1, 1, 1, 1), (2, 2, 2, 2), (1, 2, 2, 1), (2, 4, 2, 1)],
+    ids=["1p1d-tp1", "2p2d-tp2", "1p2d-ptp2-dtp1", "2p4d-ptp2-dtp1"],
 )
 def test_ascend_mooncake_pd(npu_runtime, n_prefill, n_decode, prefill_tp, decode_tp):
     from verl.workers.config import DisaggregationConfig, HFModelConfig, RolloutConfig
@@ -159,13 +163,15 @@ def test_ascend_mooncake_pd(npu_runtime, n_prefill, n_decode, prefill_tp, decode
         assert len({engine_id for _, engine_id in identities}) == n_prefill + n_decode
         decode_ids = [engine_id for role, engine_id in identities if role == "decode"]
 
-        async def exercise_prefill(index, handle):
+        async def exercise_prefill(index, handle, context, min_blocks):
             refs = []
             for request_index in range(2 * n_decode):
-                messages = [{"role": "user", "content": f"Explain gravity in simple terms. Example {request_index}."}]
+                question = f"{context}Explain gravity in simple terms. Example {index}-{request_index}."
+                messages = [{"role": "user", "content": question}]
                 prompt_ids = model_config.tokenizer.apply_chat_template(
                     messages, add_generation_prompt=True, tokenize=True, return_dict=False
                 )
+                assert len(prompt_ids) <= config.prompt_length
                 refs.append(
                     handle.generate.remote(
                         prompt_ids=prompt_ids,
@@ -175,14 +181,18 @@ def test_ascend_mooncake_pd(npu_runtime, n_prefill, n_decode, prefill_tp, decode
                 )
             outputs = await asyncio.wait_for(asyncio.gather(*refs), timeout=180)
             for output in outputs:
+                assert output.extra_fields["st_remote_blocks"] >= min_blocks, output.extra_fields
                 assert output.stop_reason == "length", output
                 assert len(output.token_ids) == 16, output
                 assert all(0 <= token < len(model_config.tokenizer) for token in output.token_ids)
-            # Each P owns an independent round-robin cursor: every D must serve two requests per P.
+            # Each P must use every D twice per wave, including the multi-block wave.
             assert Counter(output.extra_fields["st_decode_engine_id"] for output in outputs) == Counter(
                 {engine_id: 2 for engine_id in decode_ids}
             )
 
-        await asyncio.gather(*[exercise_prefill(i, handle) for i, (_, handle) in enumerate(entries)])
+        for context, min_blocks in [("", 1), ("Gravity pulls objects toward Earth. " * 48, 2)]:
+            await asyncio.gather(
+                *(exercise_prefill(i, handle, context, min_blocks) for i, (_, handle) in enumerate(entries))
+            )
 
     asyncio.run(exercise())
