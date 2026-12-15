@@ -190,7 +190,13 @@ class vLLMHttpServer:
             )
         self._disaggregation_role = disaggregation_role
         self._disaggregation_kv_transfer_config = disaggregation_kv_transfer_config
-        # #9136 推荐讲解顺序。以 P0 收到会话 S、请 D1 生成回答为例，可按各处的“第 1 步”到“第 6 步”跳读。
+        # 先跟一条请求。Agent 把问题和对话历史交给模型，这份输入叫 prompt。分词器把它切成 token，
+        # 每个 token 在词表里有一个编号，prompt_ids 就是这些编号组成的列表。
+        # Prefill（P）读完输入，把注意力层为各个 token 算出的 key 和 value 保存在设备上，简称 KV 缓存。
+        # Decode（D）拿到这些结果后，可以接着逐个生成回答里的 token，省去重新计算相同输入的工作。
+        # 假设同组有 P0、D0、D1，数字是引擎编号。本例中外层把请求交给 P0，接下来由 P0 从同组挑一个 D。
+        #
+        # #9136 推荐讲解顺序。假设策略选中了 D1，按下面的编号跳读就能跟完这次请求。
         # 1. set_pd_peer() 先交代 P0 从哪里拿到候选 D，以及 session_sticky.yaml 如何接入 UniAgent。
         # 2. generate() → _pd_dispatch() 跟请求进入 P0，分清会话键 S 和这次调用的预留号 R1。
         # 3. _select_decode_peer_for_dispatch() 跟到 UniAgent，弄清楚 D1 是谁选的，以及 P0 收到什么。
@@ -198,12 +204,13 @@ class vLLMHttpServer:
         # 5. 从 finally 跟进 _release_pd_decode_peer()，看 UniAgent 怎样按 R1 扣回这一笔负载。
         # 6. 单独看训练切换。sleep()、wake_up()、clear_kv_cache() 为什么在成功后调用 _clear_pd_router_cache()？
         #
-        # 每个 P 都有自己的 D 候选列表。刚创建时列表为空，默认轮流选 D。等同组引擎都启动，
-        # launch_servers() 会调用下面的 set_pd_peer()，把实际可选的 D 交给这个 P。
+        # 每个 P 各存一份候选列表和一个轮询位置。等本组服务都就绪，管理整组的 vLLMPDReplica 才把名单交过来。
         # Filled by vLLMPDReplica.set_pd_peer for prefill-side routing.
         self._pd_decode_peers: list[ActorHandle] = []
         self._pd_prefill_side_channel_port: Optional[int] = None
         self._pd_prefill_engine_id: Optional[str] = None
+        # _pd_router 保存能联系路由器的句柄，_pd_router_kind 记录下一次选 D 用哪种方式。两者分开保存。
+        # 假如策略出了问题，P0 可以立刻改用轮询，同时还能联系原路由器归还较早的请求。
         # PD decode routing is owned by verl's upstream router. The strategy
         # config lives in rollout.custom so no PD-specific schema is required.
         self._pd_router: Any = None
@@ -386,9 +393,10 @@ class vLLMHttpServer:
         prefill_side_channel_port: int,
         prefill_engine_id: str,
     ) -> None:
-        # 第 1 步　准备候选 D。假设同组有 P0、D0、D1。P0 在启动时记下 D0 和 D1，以后每条请求都从这里选。
-        # 在 NPU 上配置了 rollout.custom.pd_router_config_path 时，P0 还会按 YAML 启动选 D 的插件。
-        # 例如 session_sticky.yaml 指定 UniAgent 的 PDDecodeRouter，再由它创建 SessionStickyDecodeSelector。
+        # 第 1 步　P0 怎么认识 D0 和 D1？vllm_pd_replica.py 的 launch_servers() 先把各引擎启动，
+        # 再对每个 P 调一次本函数。decode_peers 装的是这组 D 的 Ray 句柄。服务由 Ray 管理（称为 actor），
+        # 句柄让另一个进程里的 P0 也能调用这个服务的方法。prefill_side_channel_port 是 P0 的 KV 交接端口，
+        # prefill_engine_id 是 P0 自己的引擎标识。它们留给稍后的 P/D 交接使用。
         assert self._disaggregation_role == "prefill", (
             f"set_pd_peer must be called on the prefill server (got role={self._disaggregation_role!r})"
         )
@@ -397,6 +405,9 @@ class vLLMHttpServer:
         self._pd_prefill_side_channel_port = prefill_side_channel_port
         self._pd_prefill_engine_id = prefill_engine_id
         self._pd_decode_peer_ids = []
+        # NPU 上可以用 rollout.custom.pd_router_config_path 指定策略配置文件。文件是 YAML 格式。
+        # 以 session_sticky.yaml 为例，router_class 指定由 UniAgent 的 PDDecodeRouter 接收申请和归还，
+        # selector_class 指定由 SessionStickyDecodeSelector 实际挑 D。未设路径的 NPU 和 GPU 走本地轮询。
         router_config_path = None
         if get_device_name() == "npu":
             router_config_path = (self.config.custom or {}).get("pd_router_config_path")
@@ -404,8 +415,8 @@ class vLLMHttpServer:
             try:
                 from verl.workers.rollout.router import get_router_handle
 
-                # 同一个 D 有两种表示。地址是插件登记和归还请求时用的 server_id，Ray 句柄让 P 能调用 D.generate()。
-                # 按同一顺序把地址和句柄配对，这样插件选中 D1 时，返回的就是 D1 的句柄。
+                # .remote() 把“你在哪个地址”发给对应 D，这是一次跨进程调用（RPC）。调用发出后可以先做别的事，
+                # 遇到 await 才等结果。gather 同时等 D0、D1 的回复，即使 D1 先回答，结果的第一项仍属于 D0。
                 decode_addresses = await asyncio.gather(
                     *[decode_peer.get_server_address.remote() for decode_peer in decode_peers]
                 )
@@ -413,13 +424,18 @@ class vLLMHttpServer:
                     f"http://[{host}]:{port}" if is_valid_ipv6_address(host) else f"http://{host}:{port}"
                     for host, port in decode_addresses
                 ]
+                # 假设 D1 报回的地址拼成 http://10.0.0.8:8102。插件用这个字符串当 server_id，登记这次请求选了谁。
+                # P0 真正让 D1 生成回答时用的是 D1 的句柄。zip 把同下标的地址和句柄配成一对，
+                # strict=True 会在两列长度不同时报错。get_router_handle() 拿着这张表创建本 P 的路由器。
+                # 如果还有 P1，它也会建自己的路由器。这样 P0、P1 各自登记从自己这里派出的请求。
                 self._pd_router = get_router_handle(
                     dict(zip(decode_peer_ids, decode_peers, strict=True)),
                     router_config_path=router_config_path,
                     full_determinism=getattr(self.config, "full_determinism", False),
                 )
-                # P 向插件问一次，申请和归还分别要带哪些字段。UniAgent 申请时还需要 prompt_ids 和 reservation_id，
-                # 归还时还需要 request_id 和 reservation_id。后面两次 RPC 都按这里得到的字段传参。
+                # P0 在启动时问插件两次“除了必传项，你还要什么”。申请必传 request_id，UniAgent 还要
+                # prompt_ids 和 reservation_id。归还必传 server_id，还要 request_id 和 reservation_id。
+                # P0 将两份字段名列表保存下来，以后每次调用照单取值，避免把图片等选 D 用不到的数据也发过去。
                 acquire_fields, release_fields = await asyncio.gather(
                     self._pd_router.require_acquire_fields.remote(),
                     self._pd_router.require_release_fields.remote(),
@@ -429,6 +445,7 @@ class vLLMHttpServer:
                 self._pd_router_release_fields = list(release_fields)
                 self._pd_router_kind = "configured"
             except Exception as exc:  # noqa: BLE001 - router failure must not stop PD startup
+                # 建路由器或查询字段失败，本 P 手里仍有完整的 D 列表，可以直接按 D0、D1、D0 的顺序派发。
                 logger.warning(
                     "PD decode router %r failed to build; falling back to round-robin: %s",
                     router_config_path,
@@ -773,8 +790,13 @@ class vLLMHttpServer:
             kv_transfer_params: vLLM KV-transfer payload for PD requests.
             session_id: Sticky caller id; turns of one session go to the same DP engine.
         """
-        # 第 2 步　从这里跟一条请求。外层选中 P0 时还没算出 KV，先进入 _pd_dispatch()。稍后它带着
-        # kv_transfer_params 再调用本函数，只执行 P 的那一段，所以同一条请求不会再选一次 D。
+        # 第 2 步　假设 Agent 第一轮让模型给出一条命令，下一轮会把命令输出发回来。两轮的会话 ID 都叫 S。
+        # 在 UniAgent 的 gateway/session/session.py 里，Gateway 调 backend.generate(request_id=S, …)。
+        # 到 verl 的 LLMServerClient.generate()，它选中 P0，把 S 放进 session_id，默认再为本轮生成
+        # 一个新的引擎 request_id，叫 Q1。所以这里的 P0 同时收到 S、Q1、输入 token 和采样设置。
+        # 跟着一次请求，P0 的 generate() 会被调用两次。第一次收到整条请求时，P0 手里已有 D 名单，KV 交接参数还是 None，
+        # 所以进入 _pd_dispatch()。稍后 P0 调用自己的 generate() 来算输入，那次会带上交接参数，条件便不再成立。
+        # D1 收到请求时自身角色是 decode，也会越过这个入口，直接让自己的引擎工作。
         if self._disaggregation_role == "prefill" and self._pd_decode_peers and kv_transfer_params is None:
             return await self._pd_dispatch(
                 prompt_ids,
@@ -834,6 +856,8 @@ class vLLMHttpServer:
         if self.config.full_determinism:
             sampling_params.setdefault("seed", self.replica_rank + self.config.seed)
 
+        # 第 4 步里 P 和 D 都会经过这里。调用方给 generate() 的 kv_transfer_params 先放进 extra_args，
+        # 再随下面的 SamplingParams 一起传给 vLLM，这样引擎的 Connector 才读得到本次请求的交接指令。
         if kv_transfer_params is not None:
             extra_args = dict(sampling_params.pop("extra_args", None) or {})
             extra_args["kv_transfer_params"] = kv_transfer_params
@@ -987,6 +1011,8 @@ class vLLMHttpServer:
         if hasattr(final_res.outputs[0], "num_preempted"):
             num_preempted = final_res.outputs[0].num_preempted
 
+        # 这是第 4 步的返回方向。final_res 是引擎跑完给出的结果。若它带了 kv_transfer_params，就放进
+        # TokenOutput.extra_fields。P0 后来从 prefill_out 里取出的块编号和引擎 ID 就来自这次返回。
         response_kv_transfer_params = getattr(final_res, "kv_transfer_params", None)
         if response_kv_transfer_params is not None:
             extra_fields["kv_transfer_params"] = response_kv_transfer_params
@@ -1029,12 +1055,18 @@ class vLLMHttpServer:
         **generation_kwargs: Any,
     ) -> tuple[ActorHandle, Optional[str]]:
         """Use the configured router, or the upstream round-robin selector."""
-        # 第 3 步　跟到 UniAgent 的 uni_agent/pd_decode_router/。先看 verl_adapter.py 的 acquire_server()，
-        # P0 把 S 作为 request_id 传进去，适配器再把 S 作为 routing_key 交给 decode_selectors.py 的
-        # SessionStickyDecodeSelector.select()。假设它选中 D1。回到 verl，用 D1 的句柄发请求，留下地址归还 R1。
+        # 第 3 步　为 Q1 选一个 D，并登记这笔请求。这里说的“预留”是路由器记下谁接了多少输入，
+        # 以便下一次选 D 时把这份负载算进去。真正生成回答要等到第 4 步。
+        # 使用本地轮询时，_select_decode_peer() 用当前位置对 D 的个数取余。两个 D 对应下标 0、1、0……
+        # 于是这里返回 (选中的句柄, None)。后面的归还函数看到 None 就知道这次没有通过插件登记。
         if self._pd_router is None or self._pd_router_kind != "configured":
             return self._select_decode_peer(), None
         try:
+            # 在这份 YAML 下，下面的实参相当于 acquire_server(request_id=S, prompt_ids=输入编号, reservation_id=R1)。
+            # generation_kwargs 还装着采样设置、图片、优先级等。if name in ... 先保留插件声明要收的字段，
+            # 外面的 ** 再把小字典展开为同名参数，就像把 prompt_ids=...、reservation_id=... 直接写在调用里。
+            # 跟到 UniAgent 的 uni_agent/pd_decode_router/verl_adapter.py。acquire_server() 把 S 换成
+            # 策略认得的字段名 routing_key，再把这组参数和候选 [D0, D1] 交给 decode_selectors.py 的 select()。
             server_id, handle = await self._pd_router.acquire_server.remote(
                 request_id=routing_key,
                 **{
@@ -1047,10 +1079,15 @@ class vLLMHttpServer:
                     if name in self._pd_router_acquire_fields
                 },
             )
-        # 这次申请抛异常，就由当前 P 轮流选 D，返回的 ID 为 None，结束时跳过插件归还。下条请求仍可尝试插件。
         except Exception as exc:  # noqa: BLE001 - router failure must not break rollout
+            # 已经加载好的插件这一次调用出错，Q1 走本地轮询。此处没有切换模式，下条请求还会尝试插件。
             logger.warning("PD decode router failed; falling back to round-robin: %s", exc)
             return self._select_decode_peer(), None
+        # session_sticky 把 S 分别和 D0、D1 的地址配对，各算一个固定的哈希数，数值较大的就是首选。
+        # 若首选 D1 且它可以接单，下一轮即使多了工具输出也优先回 D1。按示例 YAML，若 D1 的 KV 占用
+        # 达到 95% 而 D0 可用，插件会正常返回 D0。待 D1 恢复，同一个 S 算出的首选仍然是 D1。
+        # 插件返回 (地址, 句柄)。先用启动名单检查这个地址确实属于本组，组外地址会在这里报错。
+        # 返回给 _pd_dispatch() 时顺序调过来，第一项供 P0 调 D.generate()，第二项供 P0 稍后归还预留。
         if server_id not in self._pd_decode_peer_ids:
             raise RuntimeError(f"decode router returned unknown server: {server_id!r}")
         return handle, server_id
@@ -1086,13 +1123,16 @@ class vLLMHttpServer:
     async def _release_pd_decode_peer(
         self, server_id: Optional[str], request_id: str, reservation_id: Optional[str] = None
     ) -> None:
-        # 第 5 步　请求结束后，从 _pd_dispatch() 的 finally 跟到这里。UniAgent 的 release_server() 用 R1
-        # 找到这次选的 D1，再交给会话策略的 release_request() 扣回输入量。D1 可以继续服务。
-        # 例如同一会话在 D1 上有 100 和 30 个输入 token，后发的短请求先结束，只扣它自己的 30，余下 100。
-        # 这里仍可用旧句柄归还，所以即便这个 P 后来改走轮询，之前登记的请求也有归还入口。
+        # 第 5 步　Q1 完成后，P0 要告诉路由器“你记在 D1 名下的这笔负载可以扣了”。D1 仍在运行。
+        # 这里的 server_id 是 D1 的地址，request_id 沿用会话键 S，reservation_id 是 Q1 独有的 R1。
+        # 本地轮询没有向插件登记，收到空地址就结束。有地址且路由器句柄还在，就能归还先前的登记，
+        # 即便第 6 步已把新请求切回轮询。
         if self._pd_router is None or server_id is None:
             return
         try:
+            # UniAgent 的 release_server() 用 R1 查出原来选的是 D1，核对地址后把 D1 的下标和 R1
+            # 交给 SessionStickyDecodeSelector.release_request()。例如 R1 和 R2 在 D1 上占 100 和 30 个
+            # 输入 token，合计 130。R2 先结束就查 R2、扣 30，留下 R1 的 100，等 R1 结束才归零。
             await self._pd_router.release_server.remote(
                 server_id=server_id,
                 **{
@@ -1102,6 +1142,7 @@ class vLLMHttpServer:
                 },
             )
         except Exception as exc:  # noqa: BLE001 - release errors are non-fatal
+            # P0 等待归还的回复。如果 RPC 抛错，这里记录警告，让原来的生成结果或异常继续返回。
             logger.warning("PD decode router release failed: %s", exc)
 
     def _dp_rank_for_session(self, session_id: Optional[str]) -> Optional[int]:
@@ -1124,13 +1165,16 @@ class vLLMHttpServer:
         session_id: Optional[str] = None,
     ) -> TokenOutput:
         """Reserve a decode peer, run prefill locally, then dispatch decode."""
-        # P0 在这里选 D、计算 prompt 的 KV，再让选中的 D 生成回答。先看下面的两个编号怎样传入第 3 步。
-        # 同一会话的两轮可以共用 routing_key，让策略尽量选回同一个 D。每次调用另发一个 reservation_id，
-        # 这样两轮即使同时运行，也各自归还自己的预留。下文的 transfer_id 则用来关联 P、D 两段的 KV 交接。
+        # P0 在这里负责整条请求。先预留 D1，再自己算输入，等 D1 生成并返回回答，最后归还预留。
+        # 读前两行时，把 session_id 代成 S、request_id 代成 Q1。or 优先取 S，缺少会话键时才取 Q1。
+        # uuid4().hex 为每次调用新建一个编号，这里把第一次的简称 R1。即便同一会话同时派发两次，
+        # 两次都用 S 找首选 D，却各有 R1、R2 可供归还。后面另建的 transfer_id 用来配对一次 KV 交接。
         effective_routing_key = session_id or request_id
         # Session affinity and per-call accounting are separate. A retry or
         # concurrent turn in the same session must not release another call.
         reservation_id = uuid.uuid4().hex
+        # create_task 启动一次选 D，并把这次尚未完成的操作保存成 acquire_task。这里需要考虑回复的先后顺序。
+        # UniAgent 可能已经记下 R1 属于 D1，P0 的调用方却在回复抵达之前取消了请求。
         acquire_task = asyncio.create_task(
             self._select_decode_peer_for_dispatch(
                 effective_routing_key,
@@ -1146,10 +1190,12 @@ class vLLMHttpServer:
             )
         )
         try:
+            # await 会等到 (D1 的句柄, D1 的地址)。shield 保护正在进行的申请，即使外层等待被取消，
+            # 下面的清理代码仍可等同一个 acquire_task 取回 D1 的地址。
             decode_peer, decode_peer_id = await asyncio.shield(acquire_task)
         except asyncio.CancelledError:
-            # 讲完第 5 步，再回来看取消的情况。UniAgent 可能已经登记预留，P0 还没等到回复就被取消了。
-            # shield 保留原申请，等拿到 D 的 ID 再归还。下面的循环始终等同一个清理任务，完成后再向上抛出取消。
+            # 讲完第 5 步再看这个分支。此时还没有开始 prefill，也没进入下面带 finally 的代码。
+            # 若直接退出，已登记的 R1 可能一直算作 D1 的负载。先等原申请回复，再凭返回的地址归还 R1。
             # Cancelling an ObjectRef waiter does not cancel the remote acquire.
             # Keep its result so an already-recorded reservation can be released.
             async def release_after_acquire():
@@ -1157,6 +1203,8 @@ class vLLMHttpServer:
                 await self._release_pd_decode_peer(server_id, effective_routing_key, reservation_id=reservation_id)
 
             cleanup_task = asyncio.create_task(release_after_acquire())
+            # 外部可能又发一次取消。每轮循环都等刚创建的同一个清理任务，因此不会反复申请 D 或重复归还。
+            # 清理结束或记录了清理异常后，下面的 raise 仍把调用方原来的取消向上传递。
             # Repeated caller cancellation must not interrupt this cleanup.
             while True:
                 try:
@@ -1172,8 +1220,11 @@ class vLLMHttpServer:
         try:
             connector = (self._disaggregation_kv_transfer_config or {}).get("kv_connector", "")
 
-            # 第 4 步　选好 D1 后，回到这里看已有的 P/D 交接。P 用采样参数的副本走一个生成步，丢弃临时 token。
-            # P 完成后，_build_pd_decode_kv_params() 按 Connector 整理交接参数。D 收到这些参数和用户原来的采样设置。
+            # 第 4 步　选好 D1 后，回到已有的 P/D 交接。采样设置决定回答怎样生成，例如最多输出多少个 token。
+            # 假设 Q1 有 100 个输入 token，用户允许生成 20 个。P0 要读完全部 100 个输入。
+            # 这里复用 generate()，它要求至少允许输出 1 个 token。把上限设成 1，就能以最短的生成请求拿到 KV 信息。
+            # EOS 是结束标记。P 临时忽略它，避免第一个 token 恰好是 EOS 时，引擎按自然结束收尾而缺少可交接的块。
+            # dict() 先复制设置，pop() 去掉两种可能的长度写法。这样 P 的临时设置只作用于 Q1_P，D 仍能用原来的 20。
             # Prefill only materializes KV; discard its single generated token.
             prefill_sp = dict(sampling_params)
             prefill_sp.pop("max_tokens", None)
@@ -1181,12 +1232,17 @@ class vLLMHttpServer:
             prefill_sp["max_tokens"] = 1
             prefill_sp["ignore_eos"] = True
             transfer_id = uuid.uuid4().hex
+            # 把这个新传输号叫 T1。下面两项开关是发给本次 P 请求的指令。从 P0 看，do_remote_decode=True
+            # 表示后续生成交给另一端，要准备可交接的 KV。do_remote_prefill=False 表示输入由 P0 自己计算。
+            # R1 留在选 D 的路由器里，T1 随 KV 交接参数走，两边可以各自找到同一次请求的记录。
             prefill_kv_params = {
                 "do_remote_decode": True,
                 "do_remote_prefill": False,
                 "transfer_id": transfer_id,
             }
 
+            # self 仍是 P0。这里把原输入、P 专用的采样设置和交接指令送进本机引擎。请求名 Q1_P 方便
+            # 跟后面的 Q1_D 区分。等 self.generate() 返回，prefill_out 是封装引擎结果的 TokenOutput。
             prefill_out = await self.generate(
                 prompt_ids,
                 prefill_sp,
@@ -1201,8 +1257,17 @@ class vLLMHttpServer:
             )
             # An aborted prefill has no completed handoff; let the caller retry
             # after resume instead of sending incomplete KV metadata to D.
+            # P 若被中止，交接还未完成，直接交回中止结果，随后仍会执行 finally。
             if getattr(prefill_out, "stop_reason", None) in ("aborted", "abort"):
                 return prefill_out
+            # 这里读取的是 P 引擎实际返回的 extra_fields["kv_transfer_params"]。例如 Ascend Mooncake V1 返回
+            # remote_block_ids=[[0]]，表示一组里有编号为 0 的缓存块。块是存放若干输入 token 的 KV 的一段空间，
+            # 字典里放的是定位信息，真正的 KV 由 Connector 传送。remote_engine_id 标识提供 KV 的 P0，
+            # 第 3 步的 server_id 则标识接单的 D1。V1 优先用实际返回值，缺字段才填默认值。
+            # 携带有效块发给 D1 时，do_remote_prefill=True 让 D1 接 P 的输入结果，do_remote_decode=False
+            # 表示回答就在 D1 生成。如果只有空组（例如 [[]]），两个标志都为 False，让 D1 就地算 prompt。
+            # 这个函数还区分另外两种协议。GPU Mooncake 用 P 的引擎 ID、联系 P 的 bootstrap 地址和 T1，
+            # NIXL 直接用 P 返回的字段。这就是调用时还要传 connector 的原因。
             decode_kv_params = self._build_pd_decode_kv_params(
                 prefill_out,
                 connector,
@@ -1210,6 +1275,8 @@ class vLLMHttpServer:
                 request_id,
             )
 
+            # 这里的句柄指向 D1。Q1_D 收到原来的 prompt_ids、用户的采样设置和刚整理好的 KV 信息。
+            # P 临时生成的那个 token 没有拼进 prompt。最终返回调用方的 token 来自 D1 的这次生成。
             return await decode_peer.generate.remote(
                 prompt_ids,
                 dict(sampling_params),
@@ -1222,22 +1289,24 @@ class vLLMHttpServer:
                 kv_transfer_params=decode_kv_params,
                 session_id=session_id,
             )
-        # 正常生成、P 提前中止或后续抛异常，都会走到这里，用选 D 时拿到的 ID 和原来的预留号归还。
         finally:
+            # Python 执行 try 里的 return 或向上抛异常前，都会先进入 finally。所以 D 正常结束、P 中止，
+            # 或等待 D 的这段调用被取消，P0 都会走到归还逻辑。此处归还的是路由登记，远端 D 的执行状态另行管理。
             await self._release_pd_decode_peer(decode_peer_id, effective_routing_key, reservation_id=reservation_id)
 
     async def _clear_pd_router_cache(self) -> None:
-        # 休眠、唤醒后重置前缀、显式清缓存，各入口在本次操作成功后调用这里。UniAgent 收到
-        # clear_sticky_cache() 后调用策略的 reset()。cache_aware 清掉“哪台 D 可能留着哪段前缀”的记录。
-        # session_sticky 在下次选 D 时用 S 和候选地址重算首选 D，
-        # 它的 reset() 直接返回，仍在运行的 R1 要留到第 5 步归还。
+        # 休眠、唤醒后重置前缀、显式清缓存，三个入口都在完成自己的引擎操作后通知这里。
+        # 注意有两份不同的数据。引擎设备上有实际的 KV，UniAgent 的 cache_aware 策略只记着类似
+        # “以这段文字开头的请求曾发给 D1”的线索。清了引擎缓存后，这条线索还在，继续据此选 D 就可能选错。
+        # clear_sticky_cache() 让策略执行自己的 reset()。cache_aware 丢弃旧前缀记录。session_sticky
+        # 每次都用 S 和 D 的地址算出首选，因此 reset() 直接返回。已登记的 R1 还要留给第 5 步结算。
         if self._pd_router is None or self._pd_router_kind != "configured":
             return
         try:
             await self._pd_router.clear_sticky_cache.remote()
         except Exception as exc:
-            # R1222 关心的是此处抛错。引擎操作已完成，记下警告并让这个 P 的新请求改走轮询。
-            # 保留原路由器句柄，先前选中 D1 的请求结束后仍可归还 R1。
+            # R1222 指出的场景是引擎已经休眠，但通知路由器时出错。若异常传出，调用方会把整次 sleep() 判为失败。
+            # 在这里记警告并切换模式，此后本 P 的新请求轮流选 D。保留原句柄，较早的 R1 仍能向原路由器归还。
             # Stop new acquisitions, but keep the handle for outstanding releases.
             self._pd_router_kind = "round_robin(fallback)"
             logger.warning("PD decode router cache clear failed (%s). Switching this P to round-robin.", exc)
@@ -1246,8 +1315,9 @@ class vLLMHttpServer:
         "wake_up", state_lane_id=lambda self: ray.get_runtime_context().get_actor_name()
     )
     async def wake_up(self, tags: list[str] | None = None):
-        # 原来两种唤醒模式各调用一次 _reset_prefix_cache()。现在将它提到分支之后，让唤醒、重置、通知按序完成。
-        # STANDALONE 跳过唤醒并直接返回。实际唤醒或重置出错时，异常在引擎调用处上报。
+        # 唤醒是让暂时休眠的推理引擎恢复工作。HYBRID 和 COLOCATED 用各自的方式唤醒，然后都要重置前缀缓存，
+        # 即清理可给相同开头的后续输入复用的计算结果。将共有的重置移到分支之后，成功后只需通知策略一次。
+        # STANDALONE 独立运行，在这里直接返回。若引擎唤醒或重置失败，异常就在那一步向上报告。
         if self.node_rank != 0:
             return
 
@@ -1269,11 +1339,15 @@ class vLLMHttpServer:
         "sleep", state_lane_id=lambda self: ray.get_runtime_context().get_actor_name()
     )
     async def sleep(self):
-        # 第 6 步　训练切换时看这里。原来引擎休眠后就返回。接入选 D 策略后，路由器可能还记着
-        # “D1 留有这段前缀”。如果继续据此选 D，下一条请求可能被发往已无法命中这段缓存的 D1。
+        # 第 6 步　训练和推理共用设备时，训练阶段需要收回设备内存，引擎可以暂时休眠。原来休眠后就返回。
+        # 加入选 D 插件后，设备上的 KV 可能已经释放，策略却还记着“D1 留有这段前缀”，所以新增一次通知。
+        # node_rank 是这个推理服务内部的节点编号，由 0 号节点发起引擎操作。当前单节点 PD 中每个 P/D 服务
+        # 自己都是 node_rank 0。free_cache_engine 关闭时，调用会直接返回。
         if self.node_rank != 0 or not self.config.free_cache_engine:
             return
 
+        # HYBRID 是训练和推理切换使用设备，交给 _sleep_hybrid() 处理。COLOCATED 用独立进程共享设备，
+        # 这里选 1 级休眠，使同卡的教师或奖励模型唤醒后可继续用原有权重。STANDALONE 有独立资源，跳过休眠。
         if self.rollout_mode == RolloutMode.HYBRID:
             await self._sleep_hybrid()
         elif self.rollout_mode == RolloutMode.COLOCATED:
@@ -1312,9 +1386,10 @@ class vLLMHttpServer:
         "clear_kv_cache", state_lane_id=lambda self: ray.get_runtime_context().get_actor_name()
     )
     async def clear_kv_cache(self):
-        # 前面的 _engine_sleep() 和 _reset_prefix_cache() 是已有的引擎操作。这里原本也会在 node_rank 0
-        # 清前缀、多模态和编码器缓存。这次新增的是最后一行，告诉路由器之前记录的前缀位置可能已经过期。
-        # 把通知放在三次清理之后，任意一步失败都会先把引擎错误交给上层，三步成功才更新策略记录。
+        # 调用方也可以显式要求清缓存。原有的 _reset_prefix_cache() 清前缀缓存，后两次引擎调用分别清理
+        # 图片等多模态输入的缓存和编码器缓存。上面的 _engine_sleep()、_reset_prefix_cache() 都是已有实现。
+        # 此处新增最后一行，把“引擎已清理完”告诉选 D 的路由器。放在末尾是因为任一步失败都要先上报
+        # 引擎错误，三步成功才更新策略记录。若只是路由通知失败，则按上面的 R1222 分支处理。
         if self.node_rank == 0:
             await self._reset_prefix_cache()
 
