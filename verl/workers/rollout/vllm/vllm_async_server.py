@@ -192,7 +192,7 @@ class vLLMHttpServer:
             )
         self._disaggregation_role = disaggregation_role
         self._disaggregation_kv_transfer_config = disaggregation_kv_transfer_config
-        # Filled by vLLMPDReplica.set_pd_peer for prefill-side routing.
+        # vLLMPDReplica 启动后把组内所有 D 交给每个 P。各 P 共享候选名单，独立记录预留。
         self._pd_decode_peers: list[ActorHandle] = []
         self._pd_prefill_side_channel_port: Optional[int] = None
         self._pd_prefill_engine_id: Optional[str] = None
@@ -392,6 +392,7 @@ class vLLMHttpServer:
                 for (host, port), peer in zip(addresses, decode_peers, strict=True):
                     address = f"[{host}]" if is_valid_ipv6_address(host) else host
                     servers[f"http://{address}:{port}"] = peer
+                # 路由状态只供本 P 使用。把策略放在 P 进程内，选 D 和归还预留各省一次 Ray RPC。
                 router = create_embedded_load_balancer(
                     servers,
                     router_config_path=config_path,
@@ -736,6 +737,7 @@ class vLLMHttpServer:
             kv_transfer_params: vLLM KV-transfer payload for PD requests.
             session_id: Sticky caller id; turns of one session go to the same DP engine.
         """
+        # 只在外层请求选一次 D。P 随后调用自己的 generate 做 prefill 时已带上 KV 交接参数。
         if self._disaggregation_role == "prefill" and self._pd_decode_peers and kv_transfer_params is None:
             return await self._pd_dispatch(
                 prompt_ids,
@@ -992,10 +994,13 @@ class vLLMHttpServer:
             yield self._select_decode_peer()
             return
 
+        # Router 接口把会话路由键叫作 request_id。同一会话的并发请求可能乱序完成，
+        # 因此每次派发单独生成 reservation_id，释放时只扣回这一笔负载。
         reservation_id = uuid.uuid4().hex
         identity = {"request_id": routing_key, "reservation_id": reservation_id}
         release_fields = {key: identity[key] for key in self._pd_router_release_fields if key in identity}
         try:
+            # 按插件声明传参。Uni-Agent 的 PDDecodeRouter 额外需要 prompt_ids 和 reservation_id。
             generation_kwargs["reservation_id"] = reservation_id
             if "prompt_ids" in self._pd_router_acquire_fields:
                 generation_kwargs["prompt_ids"] = list(prompt_ids) if prompt_ids is not None else None
@@ -1003,12 +1008,14 @@ class vLLMHttpServer:
             server_id, peer = router.acquire_server(request_id=routing_key, **fields)
         except Exception as exc:
             logger.warning("PD decode router failed; falling back to round-robin: %s", exc)
+            # 只有本次申请失败，下一次请求仍可尝试原策略。
             yield self._select_decode_peer()
             return
 
         try:
             if server_id not in self._pd_decode_peer_ids:
                 raise RuntimeError(f"decode router returned unknown server: {server_id!r}")
+            # yield 期间执行 prefill 和 decode。任一阶段抛错、取消或提前返回，都会进入 finally。
             yield peer
         finally:
             try:
@@ -1078,6 +1085,8 @@ class vLLMHttpServer:
             "transfer_id": transfer_id,
         }
 
+        # 优先用会话 ID 选 D，让多轮请求尽量复用 KV。引擎仍用 request_id 派生 _P 和 _D，
+        # transfer_id 则供 Connector 配对这一次 KV 交接。
         routing_key = session_id or request_id
         generation_kwargs = {
             "image_data": image_data,
@@ -1117,6 +1126,8 @@ class vLLMHttpServer:
         try:
             self._pd_router.clear_sticky_cache()
         except Exception as exc:
+            # 引擎已清缓存，旧的前缀记录可能失效。新请求改走轮询，
+            # 在途请求仍持有申请时的局部变量 router，退出 with 时向它归还预留。
             self._pd_router = None
             logger.warning("PD decode router cache clear failed (%s). Switching this P to round-robin.", exc)
 
