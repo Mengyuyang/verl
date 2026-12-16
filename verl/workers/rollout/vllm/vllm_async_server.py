@@ -20,7 +20,9 @@ import os
 import time
 import uuid
 import zlib
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from pprint import pprint
 from typing import Any, Callable, Optional
 
@@ -45,6 +47,7 @@ from vllm.v1.metrics.loggers import PrometheusStatLogger
 
 from verl.plugin.platform import get_platform
 from verl.utils.distributed.device import (
+    get_device_name,
     get_resource_name,
     get_visible_devices_keyword,
     is_torch_npu_available,
@@ -61,6 +64,7 @@ from verl.utils.profiler import (
 from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
+from verl.workers.rollout.router import get_router_handle
 from verl.workers.rollout.utils import (
     dedup_image_tokens,
     get_max_position_embeddings,
@@ -109,6 +113,39 @@ if os.getenv("VERL_USE_GPT_OSS", "0") == "1":
 
 logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
+
+
+# 一个 P 可以同时处理多条请求。若把释放回调存在 self 上，后到的请求会覆盖前一条的回调。
+# 用 ContextVar 让每次 _pd_dispatch 都能取回自己登记的回调。走本地轮询时没有预留，回调为空。
+_pd_release: ContextVar[Callable[[], Awaitable[None]] | None] = ContextVar("pd_release")
+
+
+@asynccontextmanager
+async def _pd_dispatch_scope():
+    # 这个装饰器包住整次 _pd_dispatch。yield 期间依次选 D、在 P 做 prefill、调用 D 做 decode。
+    # token 用于恢复进入本次调用前的上下文，和模型的输入 token、Router 的预留号都无关。
+    token = _pd_release.set(None)
+    cancelled = None
+    try:
+        yield
+    except asyncio.CancelledError as exc:
+        # 先保留第一次取消的原因。清理时如果再收到取消，调用方仍能看到最初的原因。
+        cancelled = exc
+    finally:
+        # 正常返回、prefill 提前中止和推理抛错都会到这里。先取出本次回调，再恢复外层上下文。
+        release = _pd_release.get()
+        _pd_release.reset(token)
+        if release is not None:
+            # 清理任务只创建一次。shield 保护它继续执行，外层收到取消后仍等同一个任务，
+            # 避免重复调用 release_server。这里没有超时，Router 迟迟不回复时，退出也会等待。
+            cleanup = asyncio.create_task(release())
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError as exc:
+                    cancelled = cancelled or exc
+    if cancelled is not None:
+        raise cancelled
 
 
 def _build_mooncake_decode_kv_params(
@@ -189,10 +226,17 @@ class vLLMHttpServer:
             )
         self._disaggregation_role = disaggregation_role
         self._disaggregation_kv_transfer_config = disaggregation_kv_transfer_config
-        # Filled by vLLMPDReplica.set_pd_peer for prefill-side routing.
+        # 同组的 Prefill（P）拿到相同的 Decode（D）候选列表，各自维护轮询下标和 Router。
+        # 例如 P0、P1 都能选 D1，但 P0 的 Router 只统计经过 P0 的预留。
         self._pd_decode_peers: list[ActorHandle] = []
         self._pd_prefill_side_channel_port: Optional[int] = None
         self._pd_prefill_engine_id: Optional[str] = None
+        # _pd_router 指向选 D 的 Ray Actor，真正执行生成的是 _pd_decode_peers 里的引擎 Actor。
+        # _pd_router 为 None 时直接轮询，初始化失败和清缓存失败也共用这条路径。
+        self._pd_router: Optional[ActorHandle] = None
+        self._pd_router_acquire_fields: tuple[str, ...] = ()
+        self._pd_router_release_fields: tuple[str, ...] = ()
+        self._pd_decode_peer_ids: set[str] = set()
         self._pd_peer_idx: int = 0
         self._placement_group = placement_group
 
@@ -372,9 +416,48 @@ class vLLMHttpServer:
             f"set_pd_peer must be called on the prefill server (got role={self._disaggregation_role!r})"
         )
         assert isinstance(decode_peers, list) and decode_peers, "decode_peers must be a non-empty list"
+        # vLLMPDReplica 启动各引擎后，对每个 P 调一次 set_pd_peer。先保存完整的 D 句柄列表，
+        # 即使下面加载策略失败，P 仍能轮询。端口和引擎 ID 属于本 P，供后续 KV 交接使用。
         self._pd_decode_peers = list(decode_peers)
         self._pd_prefill_side_channel_port = prefill_side_channel_port
         self._pd_prefill_engine_id = prefill_engine_id
+        self._pd_router = None
+        # 只在 NPU 上配置了 rollout.custom.pd_router_config_path 时创建 Router。
+        # GPU 或未配置策略的 P 到这里就返回，省去查询 D 地址和启动 Actor 的开销。
+        config_path = (self.config.custom or {}).get("pd_router_config_path")
+        if not config_path or get_device_name() != "npu":
+            return
+
+        try:
+            # gather 按提交顺序返回地址，D1 先响应也不会和 D0 的句柄配错。
+            # 例如 servers["http://10.0.0.8:8102"] 是 D1 的 Ray 句柄。地址用作 server_id，
+            # Router 按这个 ID 记账，P 拿返回的句柄直接调用 D1.generate.remote()。
+            addresses = await asyncio.gather(*(peer.get_server_address.remote() for peer in decode_peers))
+            servers = {}
+            for (host, port), peer in zip(addresses, decode_peers, strict=True):
+                address = f"[{host}]" if is_valid_ipv6_address(host) else host
+                servers[f"http://{address}:{port}"] = peer
+            # get_router_handle 按 YAML 的 router_class 启动独立 Actor。以 Uni-Agent 为例，
+            # PDDecodeRouter 再按 selector_class 加载策略，前缀树的查找和维护都在 Router 进程执行。
+            router = get_router_handle(
+                servers,
+                router_config_path=config_path,
+                full_determinism=getattr(self.config, "full_determinism", False),
+            )
+            # 启动时只问一次插件需要哪些额外字段。申请必传 request_id，释放必传 server_id。
+            # Uni-Agent 的 PDDecodeRouter 申请时还要 prompt_ids 和 reservation_id，
+            # 释放时还要 request_id 和 reservation_id。后续每次派发复用这两份字段列表。
+            acquire, release = await asyncio.gather(
+                router.require_acquire_fields.remote(), router.require_release_fields.remote()
+            )
+            self._pd_router_acquire_fields = tuple(acquire)
+            self._pd_router_release_fields = tuple(release)
+            self._pd_decode_peer_ids = set(servers)
+            # 等两次字段查询都成功后再启用这个句柄，避免新请求使用尚未初始化完成的 Router。
+            self._pd_router = router
+            logger.info("PD decode router: %s (%d peers)", config_path, len(servers))
+        except Exception as exc:
+            logger.warning("PD decode router %r failed to build; falling back to round-robin: %s", config_path, exc)
 
     async def launch_server(self, master_address: str = None, master_port: int = None, dp_rpc_port: int = None):
         if self.node_rank != 0:
@@ -703,6 +786,9 @@ class vLLMHttpServer:
             kv_transfer_params: vLLM KV-transfer payload for PD requests.
             session_id: Sticky caller id; turns of one session go to the same DP engine.
         """
+        # 例如请求 Q1 到达 P0，第一次调用还没有 KV 交接参数，进入 _pd_dispatch 选 D。
+        # 随后 P0 会再调用一次自己的 generate 处理 Q1_P，这时已带 kv_transfer_params，
+        # 因而跳过这个分支，直接进本地引擎。D 收到 Q1_D 时角色为 decode，也不会再次选 D。
         if self._disaggregation_role == "prefill" and self._pd_decode_peers and kv_transfer_params is None:
             return await self._pd_dispatch(
                 prompt_ids,
@@ -949,6 +1035,65 @@ class vLLMHttpServer:
         self._pd_peer_idx += 1
         return peer
 
+    async def _select_decode_peer_for_dispatch(self, routing_key: str, params: dict[str, Any]) -> ActorHandle:
+        # 将申请时的句柄留给下面的 release()。即使之后清缓存失败，self._pd_router 被置空，
+        # 已经派出的请求仍能向当初记账的 Actor 归还预留。
+        router = self._pd_router
+        if router is None:
+            return self._select_decode_peer()
+
+        # 假设会话 S 同时发出 Q1 和 Q2。两个请求都用 S 选 D，方便多轮复用前缀。
+        # Router 接口把这个路由键叫作 request_id。没有 session_id 时才用引擎请求号 Q1 或 Q2。
+        # 每次派发另建一个 reservation_id（下文简称 R1、R2），即使重试沿用 Q1 也能分开记账。
+        identity = {"request_id": routing_key, "reservation_id": uuid.uuid4().hex}
+        release_fields = {k: identity[k] for k in self._pd_router_release_fields if k in identity}
+        # params 来自 _pd_dispatch 入口的 locals()。只挑插件声明的字段，避免把 self 发给 Ray，
+        # 也避免把引擎的 request_id 再传一次。图片、视频和采样参数仍照常传给 P 和 D。
+        # reservation_id 在本函数中才生成，插件需要它时再单独补进 fields。
+        fields = {
+            k: params[k] for k in self._pd_router_acquire_fields if k in params and k not in {"self", "request_id"}
+        }
+        if "reservation_id" in self._pd_router_acquire_fields:
+            fields["reservation_id"] = identity["reservation_id"]
+
+        # 此处只定义回调。等 _pd_dispatch_scope 退出时，acquire 已经指向下方发出的那次 RPC。
+        # 再次 await 同一个 Future 可以取回原结果，不会重新选 D 或重复登记负载。
+        async def release():
+            try:
+                server_id, _ = await acquire
+            except Exception:
+                # 即使随后回退到轮询，也不能拿轮询选出的 D 去归还这次失败的申请。
+                return  # The failed acquire has no server to release.
+            try:
+                # 例如 session_sticky 把 Q1、Q2 都派给 D1，分别记下 R1 的 8192 和 R2 的 128 个 token。
+                # Q2 先结束时，release_server 按 R2 扣回 128，D1 仍有 8192 个在途输入 token。
+                # 这里更新的是策略的负载统计，远端推理的取消和引擎 KV 的释放由各自的机制处理。
+                await router.release_server.remote(server_id=server_id, **release_fields)
+            except Exception as exc:
+                # 归还失败要留下告警，同时保留原来的生成结果或推理异常。
+                logger.warning("PD decode router release failed: %s", exc)
+
+        try:
+            # 外层 generate 在 normalize_token_ids 之前进入派发。仅在插件需要 token 时转换，
+            # 已经是列表的长输入无需在 P 上再复制一份。
+            if fields.get("prompt_ids") is not None and not isinstance(fields["prompt_ids"], list):
+                fields["prompt_ids"] = list(fields["prompt_ids"])
+            # 对 Uni-Agent，这次 RPC 相当于 acquire_server(request_id=S, prompt_ids=输入列表,
+            # reservation_id=R1)。PDDecodeRouter 调用 selector.select，返回 (D1 的地址, D1 的句柄)。
+            acquire = asyncio.ensure_future(router.acquire_server.remote(request_id=routing_key, **fields))
+            # 先登记回调再 await。Router 可能已记下 R1，P 却在收到地址前被取消。
+            # shield 让原申请继续，退出时 release() 等到回复就能找到 D1 并归还 R1。
+            _pd_release.set(release)
+            server_id, peer = await asyncio.shield(acquire)
+        except Exception as exc:
+            # 普通申请错误只让本次请求走轮询。CancelledError 会传回装饰器，不会再启动一次推理。
+            logger.warning("PD decode router failed; falling back to round-robin: %s", exc)
+            return self._select_decode_peer()
+        # 收到组外地址时停止派发，避免把 KV 交给错误的 D。回调已登记，退出时仍会尝试归还。
+        if server_id not in self._pd_decode_peer_ids:
+            raise RuntimeError(f"decode router returned unknown server: {server_id!r}")
+        return peer
+
     def _build_pd_decode_kv_params(
         self,
         prefill_out: TokenOutput,
@@ -984,6 +1129,11 @@ class vLLMHttpServer:
             return None
         return zlib.crc32(str(session_id).encode()) % dp_size
 
+    # 一次派发的顺序是选 D、在本地做 prefill、把 KV 交接信息传给 D、归还路由预留。
+    # 例如 Q1 选中 D1 后，P0 用 Q1_P 最多生成一个 token，丢弃该 token，只用 KV 信息。若 prefill 被中止，
+    # 直接返回中止结果。否则 D1 用 Q1_D 和原采样参数生成回答。transfer_id 用于配对本次 KV 交接。
+    # 无论在哪一步返回或抛错，装饰器都会检查这次派发是否登记了释放回调。
+    @_pd_dispatch_scope()
     async def _pd_dispatch(
         self,
         prompt_ids: list[int],
@@ -997,7 +1147,7 @@ class vLLMHttpServer:
         session_id: Optional[str] = None,
     ) -> TokenOutput:
         """Select a round-robin decode peer, run prefill, then dispatch decode."""
-        decode_peer = self._select_decode_peer()
+        decode_peer = await self._select_decode_peer_for_dispatch(session_id or request_id, locals())
         connector = (self._disaggregation_kv_transfer_config or {}).get("kv_connector", "")
 
         # Prefill only materializes KV; discard its single generated token.
@@ -1049,6 +1199,20 @@ class vLLMHttpServer:
             session_id=session_id,
         )
 
+    async def _clear_pd_router_cache(self) -> None:
+        # sleep、wake_up 和 clear_kv_cache 在引擎操作成功后通知 Router。以 cache_aware 为例，
+        # 引擎清掉 KV 后，前缀树里“这段输入曾发给 D1”的记录可能已经过期，需要同步清掉。
+        # 正在执行的请求仍要保留各自的预留，等对应派发结束再归还。
+        if self._pd_router is None:
+            return
+        try:
+            await self._pd_router.clear_sticky_cache.remote()
+        except Exception as exc:
+            # 清理失败会让后续请求持续走轮询，直到 set_pd_peer 再次成功启用 Router。
+            # 这和某一次 acquire_server 失败不同，后者在下一次请求中仍会尝试原策略。
+            self._pd_router = None
+            logger.warning("PD decode router cache clear failed (%s). Switching this P to round-robin.", exc)
+
     @RLInsightLogger.trace_state_decorator(
         "wake_up", state_lane_id=lambda self: ray.get_runtime_context().get_actor_name()
     )
@@ -1061,13 +1225,14 @@ class vLLMHttpServer:
             # processes across all DP shards (unlike collective_rpc which only reaches
             # TP workers within a single shard).
             await self.engine.wake_up(tags=tags or self._get_wake_up_tags())
-            await self._reset_prefix_cache()
         elif self.rollout_mode == RolloutMode.COLOCATED:
             # Directly call engine to wake up without sync weights.
             await self.engine.wake_up(tags=self._get_wake_up_tags())
-            await self._reset_prefix_cache()
-        elif self.rollout_mode == RolloutMode.STANDALONE:
+        else:
             logger.info("skip wake_up in standalone mode")
+            return
+        await self._reset_prefix_cache()
+        await self._clear_pd_router_cache()
 
     @RLInsightLogger.trace_state_decorator(
         "sleep", state_lane_id=lambda self: ray.get_runtime_context().get_actor_name()
@@ -1081,8 +1246,10 @@ class vLLMHttpServer:
         elif self.rollout_mode == RolloutMode.COLOCATED:
             # A colocated teacher or reward server can wake without an actor weight upload.
             await self._engine_sleep(level=1)
-        elif self.rollout_mode == RolloutMode.STANDALONE:
+        else:
             logger.info("skip sleep in standalone mode")
+            return
+        await self._clear_pd_router_cache()
 
     async def _engine_sleep(self, level: int):
         # Sleep discards the KV cache and, by default, resets the KV connector, which for a shared store
@@ -1115,6 +1282,7 @@ class vLLMHttpServer:
 
             await self.engine.reset_mm_cache()
             await self.engine.reset_encoder_cache()
+            await self._clear_pd_router_cache()
 
     @RLInsightLogger.trace_state_decorator(
         "release_kv_cache", state_lane_id=lambda self: ray.get_runtime_context().get_actor_name()
