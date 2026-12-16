@@ -26,6 +26,7 @@ import os
 import socket
 import types
 import uuid
+from contextlib import asynccontextmanager
 from ipaddress import ip_address
 from operator import attrgetter
 from pathlib import Path
@@ -48,7 +49,9 @@ def _load_functions(path, names, owner=None, **namespace):
     nodes = [n for n in body if getattr(n, "name", None) in names]
     assert len(nodes) == len(names)
     for node in nodes:
-        node.decorator_list = []
+        node.decorator_list = [
+            dec for dec in node.decorator_list if isinstance(dec, ast.Name) and dec.id == "asynccontextmanager"
+        ]
     # Postpone annotations, as the optional runtime types are not imported here.
     module = ast.Module(body=[*ast.parse("from __future__ import annotations").body, *nodes], type_ignores=[])
     scope = {"asyncio": asyncio, "uuid": uuid, "logger": logging.getLogger(__name__), **namespace}
@@ -528,16 +531,29 @@ def test_manager_registers_metrics_separately_from_request_routing(
         update_prometheus.assert_not_called()
 
 
-@pytest.mark.parametrize("connector", ["NixlConnector", "MooncakeConnector", "MooncakeConnectorV1"])
-@pytest.mark.parametrize("outcome", ["success", "prefill_error", "decode_error", "cancelled"])
-def test_pd_dispatch_preserves_handoff_and_errors(connector, outcome):
+def _bind_pd_dispatch(stub):
     helper = _load_functions(SERVER, ["_build_mooncake_decode_kv_params"])
     methods = _load_functions(
         SERVER,
-        ["_pd_dispatch", "_build_pd_decode_kv_params", "_select_decode_peer_for_dispatch", "_release_pd_decode_peer"],
+        [
+            "_pd_dispatch",
+            "_reserve_decode_peer",
+            "_select_decode_peer_for_dispatch",
+            "_release_pd_decode_peer",
+            "_build_pd_decode_kv_params",
+        ],
         "vLLMHttpServer",
+        asynccontextmanager=asynccontextmanager,
         _build_mooncake_decode_kv_params=helper._build_mooncake_decode_kv_params,
     )
+    for name, method in vars(methods).items():
+        if not hasattr(stub, name):
+            setattr(stub, name, types.MethodType(method, stub))
+
+
+@pytest.mark.parametrize("connector", ["NixlConnector", "MooncakeConnector", "MooncakeConnectorV1"])
+@pytest.mark.parametrize("outcome", ["success", "prefill_error", "decode_error", "cancelled"])
+def test_pd_dispatch_preserves_handoff_and_errors(connector, outcome):
     decode = AsyncMock(return_value="generated")
     if outcome == "decode_error":
         decode.side_effect = RuntimeError("decode failed")
@@ -556,16 +572,26 @@ def test_pd_dispatch_preserves_handoff_and_errors(connector, outcome):
         _pd_prefill_side_channel_port=30000,
         generate=generate,
     )
-    for name in ("_build_pd_decode_kv_params", "_select_decode_peer_for_dispatch", "_release_pd_decode_peer"):
-        setattr(stub, name, types.MethodType(getattr(methods, name), stub))
+    _bind_pd_dispatch(stub)
     sampling = {"max_tokens": 20, "ignore_eos": False}
+    generation = {
+        "session_id": "session",
+        "priority": 7,
+        "image_data": ["image"],
+        "video_data": ["video"],
+        "audio_data": ["audio"],
+        "mm_processor_kwargs": {"fps": 2},
+    }
 
     async def run():
-        return await methods._pd_dispatch(stub, [1, 2], sampling, "req", session_id="session")
+        return await stub._pd_dispatch([1, 2], sampling, "req", **generation)
 
     if outcome == "success":
         assert asyncio.run(run()) == "generated"
         assert decode.await_args.args == ([1, 2], sampling, "req_D")
+        assert generate.await_args.args[2] == "req_P"
+        for call in (generate.await_args, decode.await_args):
+            assert {key: value for key, value in call.kwargs.items() if key != "kv_transfer_params"} == generation
         params = decode.await_args.kwargs["kv_transfer_params"]
         if connector != "NixlConnector":
             assert params["do_remote_prefill"] is True
@@ -640,13 +666,6 @@ def test_decode_router_only_receives_declared_fields(fields):
 @pytest.mark.parametrize("outcome", ["success", "prefill_error", "decode_error", "cancelled"])
 @pytest.mark.parametrize("release_fields", [[], ["request_id"], ["request_id", "reservation_id"]])
 def test_dispatch_releases_reservation_on_every_exit(outcome, release_fields):
-    helper = _load_functions(SERVER, ["_build_mooncake_decode_kv_params"])
-    methods = _load_functions(
-        SERVER,
-        ["_pd_dispatch", "_build_pd_decode_kv_params", "_release_pd_decode_peer"],
-        "vLLMHttpServer",
-        _build_mooncake_decode_kv_params=helper._build_mooncake_decode_kv_params,
-    )
     release = AsyncMock()
     decode = AsyncMock(return_value="generated")
     if outcome == "decode_error":
@@ -668,11 +687,10 @@ def test_dispatch_releases_reservation_on_every_exit(outcome, release_fields):
         _pd_prefill_side_channel_port=12345,
         generate=generate,
     )
-    stub._build_pd_decode_kv_params = types.MethodType(methods._build_pd_decode_kv_params, stub)
-    stub._release_pd_decode_peer = types.MethodType(methods._release_pd_decode_peer, stub)
+    _bind_pd_dispatch(stub)
 
     async def run():
-        return await methods._pd_dispatch(stub, [1, 2], {"max_tokens": 20}, "turn", session_id="session")
+        return await stub._pd_dispatch([1, 2], {"max_tokens": 20}, "turn", session_id="session")
 
     if outcome == "success":
         assert asyncio.run(run()) == "generated"
@@ -699,10 +717,6 @@ def test_dispatch_releases_reservation_on_every_exit(outcome, release_fields):
 
 @pytest.mark.parametrize("repeat_cancel", [None, "acquire", "release"])
 def test_pending_acquire_cancellation_releases_after_reply(repeat_cancel):
-    methods = _load_functions(
-        SERVER, ["_pd_dispatch", "_select_decode_peer_for_dispatch", "_release_pd_decode_peer"], "vLLMHttpServer"
-    )
-
     async def run():
         recorded, reply, releasing, release_reply = [asyncio.Event() for _ in range(4)]
         reservations = {}
@@ -741,11 +755,8 @@ def test_pending_acquire_cancellation_releases_after_reply(repeat_cancel):
             _select_decode_peer=Mock(side_effect=AssertionError("unexpected fallback")),
             generate=AsyncMock(side_effect=AssertionError("cancelled request must not run prefill")),
         )
-        for name in ("_select_decode_peer_for_dispatch", "_release_pd_decode_peer"):
-            setattr(stub, name, types.MethodType(getattr(methods, name), stub))
-        dispatch = asyncio.create_task(
-            methods._pd_dispatch(stub, [1], {"max_tokens": 20}, "turn", session_id="session")
-        )
+        _bind_pd_dispatch(stub)
+        dispatch = asyncio.create_task(stub._pd_dispatch([1], {"max_tokens": 20}, "turn", session_id="session"))
         await asyncio.wait_for(recorded.wait(), 1)
         dispatch.cancel("request cancelled")
         # Let the first cancellation enter cleanup before issuing another.
@@ -1093,11 +1104,6 @@ def test_original_router_selection_test_matches_current_production_methods():
 
 
 def test_concurrent_same_session_dispatches_have_distinct_matching_reservations():
-    methods = _load_functions(
-        SERVER,
-        ["_pd_dispatch", "_select_decode_peer_for_dispatch", "_release_pd_decode_peer", "_build_pd_decode_kv_params"],
-        "vLLMHttpServer",
-    )
     acquire = AsyncMock()
     release = AsyncMock()
     decode = AsyncMock(return_value="generated")
@@ -1115,12 +1121,11 @@ def test_concurrent_same_session_dispatches_have_distinct_matching_reservations(
         _disaggregation_kv_transfer_config={"kv_connector": "NixlConnector"},
         generate=AsyncMock(return_value=types.SimpleNamespace(extra_fields={"kv_transfer_params": {}})),
     )
-    for name in ("_select_decode_peer_for_dispatch", "_release_pd_decode_peer", "_build_pd_decode_kv_params"):
-        setattr(stub, name, types.MethodType(getattr(methods, name), stub))
+    _bind_pd_dispatch(stub)
 
     async def run():
         return await asyncio.gather(
-            *[methods._pd_dispatch(stub, [1], {}, "same-request-id", session_id="session") for _ in range(2)]
+            *[stub._pd_dispatch([1], {}, "same-request-id", session_id="session") for _ in range(2)]
         )
 
     assert asyncio.run(run()) == ["generated", "generated"]

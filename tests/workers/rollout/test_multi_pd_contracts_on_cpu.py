@@ -22,7 +22,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from test_pd_contracts_on_cpu import PORTS, REPLICA, SERVER, _load_functions, _metrics_pd_replica, _remote
+from test_pd_contracts_on_cpu import PORTS, REPLICA, _bind_pd_dispatch, _load_functions, _metrics_pd_replica, _remote
 
 ADAPTER = "verl/workers/rollout/vllm/vllm_rollout.py"
 UTILS = "verl/workers/rollout/vllm/utils/vllm_utils.py"
@@ -30,7 +30,6 @@ UTILS = "verl/workers/rollout/vllm/utils/vllm_utils.py"
 
 @pytest.mark.parametrize("reason", ["aborted", "abort"])
 def test_aborted_prefill_returns_without_decode_and_releases_reservation(reason):
-    dispatch = _load_functions(SERVER, ["_pd_dispatch"], "vLLMHttpServer")._pd_dispatch
     decode = AsyncMock()
     peer = SimpleNamespace(generate=SimpleNamespace(remote=decode))
     result = SimpleNamespace(stop_reason=reason, extra_fields={})
@@ -42,7 +41,8 @@ def test_aborted_prefill_returns_without_decode_and_releases_reservation(reason)
         generate=AsyncMock(return_value=result),
     )
     original_sampling = {"max_tokens": 100, "ignore_eos": False}
-    assert asyncio.run(dispatch(replica, [1], original_sampling, "turn")) is result
+    _bind_pd_dispatch(replica)
+    assert asyncio.run(replica._pd_dispatch([1], original_sampling, "turn")) is result
     decode.assert_not_awaited()
     assert replica.generate.await_args.args[1] == {"max_tokens": 1, "ignore_eos": True}
     assert original_sampling == {"max_tokens": 100, "ignore_eos": False}

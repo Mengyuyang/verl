@@ -445,6 +445,9 @@ class _DispatchStub:
 
         return vLLMHttpServer._select_decode_peer(self)
 
+    def _reserve_decode_peer(self, routing_key, prompt_ids, **generation_kwargs):
+        return _import_http_server()._reserve_decode_peer(self, routing_key, prompt_ids, **generation_kwargs)
+
     async def _select_decode_peer_for_dispatch(self, routing_key, prompt_ids, reservation_id=None, **generation_kwargs):
         from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
 
@@ -463,10 +466,10 @@ class _DispatchStub:
             request_id,
         )
 
-    async def _release_pd_decode_peer(self, server_id, request_id, reservation_id=None):
+    async def _release_pd_decode_peer(self, server_id, routing_key, reservation_id=None):
         from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
 
-        return await vLLMHttpServer._release_pd_decode_peer(self, server_id, request_id, reservation_id=reservation_id)
+        return await vLLMHttpServer._release_pd_decode_peer(self, server_id, routing_key, reservation_id=reservation_id)
 
 
 def _import_http_server():
