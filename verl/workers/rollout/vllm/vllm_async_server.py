@@ -20,8 +20,9 @@ import os
 import time
 import uuid
 import zlib
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Mapping
+from contextlib import ExitStack, asynccontextmanager
+from contextvars import ContextVar
 from pprint import pprint
 from typing import Any, Callable, Optional
 
@@ -63,7 +64,7 @@ from verl.utils.profiler import (
 from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
-from verl.workers.rollout.router import RequestLoadBalancer, create_embedded_load_balancer
+from verl.workers.rollout.router import create_embedded_load_balancer
 from verl.workers.rollout.utils import (
     dedup_image_tokens,
     get_max_position_embeddings,
@@ -112,6 +113,20 @@ if os.getenv("VERL_USE_GPT_OSS", "0") == "1":
 
 logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
+
+
+_pd_reservations: ContextVar[ExitStack] = ContextVar("pd_reservations")
+
+
+@asynccontextmanager
+async def _pd_dispatch_scope():
+    # 同一个 P 可并发派发，同一个协程也可能连续处理多轮。预留只活到本次派发返回。
+    with ExitStack() as stack:
+        token = _pd_reservations.set(stack)
+        try:
+            yield
+        finally:
+            _pd_reservations.reset(token)
 
 
 def _build_mooncake_decode_kv_params(
@@ -196,9 +211,7 @@ class vLLMHttpServer:
         self._pd_decode_peers: list[ActorHandle] = []
         self._pd_prefill_side_channel_port: Optional[int] = None
         self._pd_prefill_engine_id: Optional[str] = None
-        self._pd_router: Optional[RequestLoadBalancer] = None
-        self._pd_router_acquire_fields: list[str] = []
-        self._pd_router_release_fields: list[str] = []
+        self._pd_router = None
         self._pd_decode_peer_ids: set[str] = set()
         self._pd_peer_idx: int = 0
         self._placement_group = placement_group
@@ -383,32 +396,25 @@ class vLLMHttpServer:
         self._pd_prefill_side_channel_port = prefill_side_channel_port
         self._pd_prefill_engine_id = prefill_engine_id
         self._pd_router = None
-        config_path = (self.config.custom or {}).get("pd_router_config_path") if get_device_name() == "npu" else None
-        kind = "round_robin"
-        if config_path:
-            try:
-                addresses = await asyncio.gather(*(peer.get_server_address.remote() for peer in decode_peers))
-                servers = {}
-                for (host, port), peer in zip(addresses, decode_peers, strict=True):
-                    address = f"[{host}]" if is_valid_ipv6_address(host) else host
-                    servers[f"http://{address}:{port}"] = peer
-                # 路由状态只供本 P 使用。把策略放在 P 进程内，选 D 和归还预留各省一次 Ray RPC。
-                router = create_embedded_load_balancer(
-                    servers,
-                    router_config_path=config_path,
-                    full_determinism=getattr(self.config, "full_determinism", False),
-                )
-                self._pd_router_acquire_fields = list(router.require_acquire_fields())
-                self._pd_router_release_fields = list(router.require_release_fields())
-                self._pd_decode_peer_ids = set(servers)
-                self._pd_router = router
-                kind = "configured"
-            except Exception as exc:
-                kind = "round_robin(fallback)"
-                logger.warning("PD decode router %r failed to build; falling back to round-robin: %s", config_path, exc)
-        logger.info(
-            "PD decode selector: %s (router_config_path=%s, candidates=%d)", kind, config_path, len(decode_peers)
-        )
+        config_path = (self.config.custom or {}).get("pd_router_config_path")
+        if not config_path or get_device_name() != "npu":
+            return
+
+        try:
+            addresses = await asyncio.gather(*(peer.get_server_address.remote() for peer in decode_peers))
+            servers = {}
+            for (host, port), peer in zip(addresses, decode_peers, strict=True):
+                address = f"[{host}]" if is_valid_ipv6_address(host) else host
+                servers[f"http://{address}:{port}"] = peer
+            # 路由状态只供本 P 使用。把策略放在 P 进程内，选 D 和归还预留各省一次 Ray RPC。
+            router = create_embedded_load_balancer(servers, router_config_path=config_path)
+            if not callable(getattr(router, "reserve_decode_peer", None)):
+                raise TypeError("PD router must implement reserve_decode_peer(routing_key, prompt_ids)")
+            self._pd_decode_peer_ids = set(servers)
+            self._pd_router = router
+            logger.info("PD decode router: %s (%d peers)", config_path, len(servers))
+        except Exception as exc:
+            logger.warning("PD decode router %r failed to build; falling back to round-robin: %s", config_path, exc)
 
     async def launch_server(self, master_address: str = None, master_port: int = None, dp_rpc_port: int = None):
         if self.node_rank != 0:
@@ -978,50 +984,24 @@ class vLLMHttpServer:
         )
         return self._postprocess_output(output, final_res, sampling_params)
 
-    def _select_decode_peer(self) -> ActorHandle:
-        """Round-robin across decode peers."""
+    def _select_decode_peer(self, routing_key: str, prompt_ids: list[int]) -> ActorHandle:
+        """Prefer the configured local router and fall back to round-robin for this call."""
+        if self._pd_router is not None:
+            # 路由键用于多轮亲和。每次请求的预留和释放由插件配对，和引擎请求 ID 无关。
+            stack = _pd_reservations.get()
+            try:
+                reservation = self._pd_router.reserve_decode_peer(routing_key, prompt_ids)
+                server_id, peer = stack.enter_context(reservation)
+            except Exception as exc:
+                logger.warning("PD decode router failed; falling back to round-robin: %s", exc)
+            else:
+                if server_id not in self._pd_decode_peer_ids:
+                    raise RuntimeError(f"decode router returned unknown server: {server_id!r}")
+                return peer
+
         peer = self._pd_decode_peers[self._pd_peer_idx % len(self._pd_decode_peers)]
         self._pd_peer_idx += 1
         return peer
-
-    @contextmanager
-    def _reserve_decode_peer(
-        self, routing_key: str, prompt_ids: Sequence[int], **generation_kwargs: Any
-    ) -> Iterator[ActorHandle]:
-        """Use the session key for affinity and a per-call reservation for release."""
-        router = self._pd_router
-        if router is None:
-            yield self._select_decode_peer()
-            return
-
-        # Router 接口把会话路由键叫作 request_id。同一会话的并发请求可能乱序完成，
-        # 因此每次派发单独生成 reservation_id，释放时只扣回这一笔负载。
-        reservation_id = uuid.uuid4().hex
-        identity = {"request_id": routing_key, "reservation_id": reservation_id}
-        release_fields = {key: identity[key] for key in self._pd_router_release_fields if key in identity}
-        try:
-            # 按插件声明传参。Uni-Agent 的 PDDecodeRouter 额外需要 prompt_ids 和 reservation_id。
-            generation_kwargs["reservation_id"] = reservation_id
-            if "prompt_ids" in self._pd_router_acquire_fields:
-                generation_kwargs["prompt_ids"] = list(prompt_ids) if prompt_ids is not None else None
-            fields = {key: generation_kwargs[key] for key in self._pd_router_acquire_fields if key in generation_kwargs}
-            server_id, peer = router.acquire_server(request_id=routing_key, **fields)
-        except Exception as exc:
-            logger.warning("PD decode router failed; falling back to round-robin: %s", exc)
-            # 只有本次申请失败，下一次请求仍可尝试原策略。
-            yield self._select_decode_peer()
-            return
-
-        try:
-            if server_id not in self._pd_decode_peer_ids:
-                raise RuntimeError(f"decode router returned unknown server: {server_id!r}")
-            # yield 期间执行 prefill 和 decode。任一阶段抛错、取消或提前返回，都会进入 finally。
-            yield peer
-        finally:
-            try:
-                router.release_server(server_id=server_id, **release_fields)
-            except Exception as exc:
-                logger.warning("PD decode router release failed: %s", exc)
 
     def _build_pd_decode_kv_params(
         self,
@@ -1058,6 +1038,7 @@ class vLLMHttpServer:
             return None
         return zlib.crc32(str(session_id).encode()) % dp_size
 
+    @_pd_dispatch_scope()
     async def _pd_dispatch(
         self,
         prompt_ids: list[int],
@@ -1070,11 +1051,13 @@ class vLLMHttpServer:
         priority: int = 0,
         session_id: Optional[str] = None,
     ) -> TokenOutput:
-        """Reserve a decode peer, run prefill locally, then dispatch decode."""
+        """Select a round-robin decode peer, run prefill, then dispatch decode."""
+        decode_peer = self._select_decode_peer(session_id or request_id, prompt_ids)
         connector = (self._disaggregation_kv_transfer_config or {}).get("kv_connector", "")
 
         # Prefill only materializes KV; discard its single generated token.
         prefill_sp = dict(sampling_params)
+        prefill_sp.pop("max_tokens", None)
         prefill_sp.pop("max_new_tokens", None)
         prefill_sp["max_tokens"] = 1
         prefill_sp["ignore_eos"] = True
@@ -1085,40 +1068,41 @@ class vLLMHttpServer:
             "transfer_id": transfer_id,
         }
 
-        # 优先用会话 ID 选 D，让多轮请求尽量复用 KV。引擎仍用 request_id 派生 _P 和 _D，
-        # transfer_id 则供 Connector 配对这一次 KV 交接。
-        routing_key = session_id or request_id
-        generation_kwargs = {
-            "image_data": image_data,
-            "video_data": video_data,
-            "audio_data": audio_data,
-            "mm_processor_kwargs": mm_processor_kwargs,
-            "priority": priority,
-            "session_id": session_id,
-        }
-        with self._reserve_decode_peer(
-            routing_key, prompt_ids, sampling_params=sampling_params, **generation_kwargs
-        ) as decode_peer:
-            prefill_out = await self.generate(
-                prompt_ids,
-                prefill_sp,
-                f"{request_id}_P",
-                kv_transfer_params=prefill_kv_params,
-                **generation_kwargs,
-            )
-            # An aborted prefill has no completed handoff; let the caller retry
-            # after resume instead of sending incomplete KV metadata to D.
-            if getattr(prefill_out, "stop_reason", None) in ("aborted", "abort"):
-                return prefill_out
-            decode_kv_params = self._build_pd_decode_kv_params(prefill_out, connector, transfer_id, request_id)
+        prefill_out = await self.generate(
+            prompt_ids,
+            prefill_sp,
+            f"{request_id}_P",
+            image_data=image_data,
+            video_data=video_data,
+            audio_data=audio_data,
+            mm_processor_kwargs=mm_processor_kwargs,
+            priority=priority,
+            kv_transfer_params=prefill_kv_params,
+            session_id=session_id,
+        )
+        # An aborted prefill has no completed handoff; let the caller retry
+        # after resume instead of sending incomplete KV metadata to D.
+        if getattr(prefill_out, "stop_reason", None) in ("aborted", "abort"):
+            return prefill_out
+        decode_kv_params = self._build_pd_decode_kv_params(
+            prefill_out,
+            connector,
+            transfer_id,
+            request_id,
+        )
 
-            return await decode_peer.generate.remote(
-                prompt_ids,
-                dict(sampling_params),
-                f"{request_id}_D",
-                kv_transfer_params=decode_kv_params,
-                **generation_kwargs,
-            )
+        return await decode_peer.generate.remote(
+            prompt_ids,
+            dict(sampling_params),
+            f"{request_id}_D",
+            image_data=image_data,
+            video_data=video_data,
+            audio_data=audio_data,
+            mm_processor_kwargs=mm_processor_kwargs,
+            priority=priority,
+            kv_transfer_params=decode_kv_params,
+            session_id=session_id,
+        )
 
     def _clear_pd_router_cache(self) -> None:
         if self._pd_router is None:
@@ -1126,8 +1110,7 @@ class vLLMHttpServer:
         try:
             self._pd_router.clear_sticky_cache()
         except Exception as exc:
-            # 引擎已清缓存，旧的前缀记录可能失效。新请求改走轮询，
-            # 在途请求仍持有申请时的局部变量 router，退出 with 时向它归还预留。
+            # 新请求改走轮询。在途请求退出时仍由原来的 Router 归还预留。
             self._pd_router = None
             logger.warning("PD decode router cache clear failed (%s). Switching this P to round-robin.", exc)
 
