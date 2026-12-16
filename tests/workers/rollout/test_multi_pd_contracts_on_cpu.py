@@ -42,8 +42,10 @@ def test_aborted_prefill_returns_without_decode_and_releases_reservation(reason)
     decode.assert_not_awaited()
     assert replica.generate.await_args.args[1] == {"max_tokens": 1, "ignore_eos": True}
     assert original_sampling == {"max_tokens": 100, "ignore_eos": False}
-    replica._pd_router.reserve_decode_peer.assert_called_once_with("turn", [1])
-    replica._pd_router.reserve_decode_peer.return_value.__exit__.assert_called_once()
+    reservation = replica._pd_router.acquire_server.remote.await_args.kwargs["reservation_id"]
+    replica._pd_router.release_server.remote.assert_awaited_once_with(
+        server_id="d", request_id="turn", reservation_id=reservation
+    )
 
 
 @pytest.mark.parametrize("device,backend", [("cuda", "nixl"), ("cuda", "mooncake"), ("npu", "mooncake")])

@@ -428,6 +428,8 @@ class _DispatchStub:
         self._pd_decode_peers = list(decode_peers)
         self._pd_decode_peer_ids = list(decode_peers)
         self._pd_router = router
+        self._pd_router_acquire_fields = ["prompt_ids"]
+        self._pd_router_release_fields = ["request_id"]
         self._pd_peer_idx = 0
         # Used by _pd_dispatch to branch between NIXL (read kv_transfer_params
         # back from prefill) and Mooncake (construct it locally from prefill
@@ -437,8 +439,11 @@ class _DispatchStub:
         self._pd_prefill_side_channel_host = "127.0.0.1"
         self._pd_prefill_side_channel_port = 5559
 
-    def _select_decode_peer(self, routing_key, prompt_ids):
-        return _import_http_server()._select_decode_peer(self, routing_key, prompt_ids)
+    def _select_decode_peer(self):
+        return _import_http_server()._select_decode_peer(self)
+
+    async def _select_decode_peer_for_dispatch(self, routing_key, params):
+        return await _import_http_server()._select_decode_peer_for_dispatch(self, routing_key, params)
 
     def _build_pd_decode_kv_params(self, prefill_out, connector, transfer_id, request_id):
         from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
@@ -459,8 +464,8 @@ def _import_http_server():
     return vLLMHttpServer
 
 
-def _select_peer(server_cls, stub, routing_key="test"):
-    return server_cls._select_decode_peer(stub, routing_key, [])
+def _select_peer(server_cls, stub):
+    return server_cls._select_decode_peer(stub)
 
 
 def test_select_decode_peer_round_robin_cycles():
@@ -499,15 +504,15 @@ def test_router_selection_acquires_and_releases_peer():
     server_cls = _import_http_server()
     router = MagicMock()
     peer = SimpleNamespace(generate=SimpleNamespace(remote=AsyncMock(return_value="generated")))
-    reservation = router.reserve_decode_peer.return_value
-    reservation.__enter__.return_value = ("peer1", peer)
+    router.acquire_server.remote = AsyncMock(return_value=("peer1", peer))
+    router.release_server.remote = AsyncMock()
     stub = _DispatchStub(decode_peers=["peer0", "peer1"], router=router)
     stub.generate = AsyncMock(return_value=SimpleNamespace(extra_fields={"kv_transfer_params": {}}))
 
     result = asyncio.run(server_cls._pd_dispatch(stub, [1, 2, 3], {}, "turn", session_id="session-1"))
     assert result == "generated"
-    router.reserve_decode_peer.assert_called_once_with("session-1", [1, 2, 3])
-    reservation.__exit__.assert_called_once()
+    router.acquire_server.remote.assert_awaited_once_with(request_id="session-1", prompt_ids=[1, 2, 3])
+    router.release_server.remote.assert_awaited_once_with(server_id="peer1", request_id="session-1")
 
 
 def test_pd_dispatch_routes_prefill_leg_then_decode_peer():
