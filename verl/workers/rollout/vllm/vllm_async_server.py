@@ -45,6 +45,7 @@ from vllm.v1.metrics.loggers import PrometheusStatLogger
 
 from verl.plugin.platform import get_platform
 from verl.utils.distributed.device import (
+    get_device_name,
     get_resource_name,
     get_visible_devices_keyword,
     is_torch_npu_available,
@@ -60,6 +61,11 @@ from verl.utils.profiler import (
 )
 from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.config import HFModelConfig, RolloutConfig
+from verl.workers.rollout.pd_router import (
+    PDDecodeRouterClient,
+    create_pd_decode_router_client,
+    pd_dispatch_scope,
+)
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
 from verl.workers.rollout.utils import (
     dedup_image_tokens,
@@ -193,6 +199,8 @@ class vLLMHttpServer:
         self._pd_decode_peers: list[ActorHandle] = []
         self._pd_prefill_side_channel_port: Optional[int] = None
         self._pd_prefill_engine_id: Optional[str] = None
+        # Optional decode-router client. None keeps native round-robin.
+        self._pd_router_client: Optional[PDDecodeRouterClient] = None
         self._pd_peer_idx: int = 0
         self._placement_group = placement_group
 
@@ -375,6 +383,47 @@ class vLLMHttpServer:
         self._pd_decode_peers = list(decode_peers)
         self._pd_prefill_side_channel_port = prefill_side_channel_port
         self._pd_prefill_engine_id = prefill_engine_id
+        self._pd_router_client = None
+
+        custom = self.config.custom or {}
+        if not custom.get("pd_decode_router_enabled", False):
+            return
+        if get_device_name() != "npu":
+            logger.warning("PD decode router is only supported on NPU; keeping native round-robin")
+            return
+        policy = custom.get("pd_decode_router_policy")
+        if not policy or policy == "round_robin":
+            return
+
+        try:
+            decode_addresses = await asyncio.gather(
+                *[decode_peer.get_server_address.remote() for decode_peer in decode_peers]
+            )
+            decode_peer_ids = [
+                f"http://[{host}]:{port}" if is_valid_ipv6_address(host) else f"http://{host}:{port}"
+                for host, port in decode_addresses
+            ]
+            client = await create_pd_decode_router_client(
+                dict(zip(decode_peer_ids, decode_peers, strict=True)),
+                policy=policy,
+                fallback=self._select_decode_peer,
+                **dict(custom.get("pd_decode_router_kwargs") or {}),
+            )
+        except Exception as exc:
+            logger.warning(
+                "PD decode router policy %r failed to initialize; keeping native round-robin: %s",
+                policy,
+                exc,
+            )
+            return
+
+        self._pd_router_client = client
+        logger.info(
+            "PD decode router actor enabled: policy=%s (prefill=%s, decode_candidates=%d)",
+            policy,
+            prefill_engine_id,
+            len(decode_peers),
+        )
 
     async def launch_server(self, master_address: str = None, master_port: int = None, dp_rpc_port: int = None):
         if self.node_rank != 0:
@@ -949,6 +998,21 @@ class vLLMHttpServer:
         self._pd_peer_idx += 1
         return peer
 
+    async def _select_decode_peer_for_dispatch(
+        self,
+        routing_key: str,
+        prompt_ids: list[int],
+    ) -> Any:
+        client = self._pd_router_client
+        if client is None or not client.active:
+            return self._select_decode_peer()
+        return await client.select_for_dispatch(routing_key, prompt_ids)
+
+    async def _clear_pd_router_cache(self) -> None:
+        client = self._pd_router_client
+        if client is not None:
+            await client.clear_cache()
+
     def _build_pd_decode_kv_params(
         self,
         prefill_out: TokenOutput,
@@ -984,6 +1048,7 @@ class vLLMHttpServer:
             return None
         return zlib.crc32(str(session_id).encode()) % dp_size
 
+    @pd_dispatch_scope
     async def _pd_dispatch(
         self,
         prompt_ids: list[int],
@@ -997,7 +1062,7 @@ class vLLMHttpServer:
         session_id: Optional[str] = None,
     ) -> TokenOutput:
         """Select a round-robin decode peer, run prefill, then dispatch decode."""
-        decode_peer = self._select_decode_peer()
+        decode_peer = await self._select_decode_peer_for_dispatch(session_id or request_id, prompt_ids)
         connector = (self._disaggregation_kv_transfer_config or {}).get("kv_connector", "")
 
         # Prefill only materializes KV; discard its single generated token.
@@ -1062,10 +1127,12 @@ class vLLMHttpServer:
             # TP workers within a single shard).
             await self.engine.wake_up(tags=tags or self._get_wake_up_tags())
             await self._reset_prefix_cache()
+            await self._clear_pd_router_cache()
         elif self.rollout_mode == RolloutMode.COLOCATED:
             # Directly call engine to wake up without sync weights.
             await self.engine.wake_up(tags=self._get_wake_up_tags())
             await self._reset_prefix_cache()
+            await self._clear_pd_router_cache()
         elif self.rollout_mode == RolloutMode.STANDALONE:
             logger.info("skip wake_up in standalone mode")
 
@@ -1078,9 +1145,11 @@ class vLLMHttpServer:
 
         if self.rollout_mode == RolloutMode.HYBRID:
             await self._sleep_hybrid()
+            await self._clear_pd_router_cache()
         elif self.rollout_mode == RolloutMode.COLOCATED:
             # A colocated teacher or reward server can wake without an actor weight upload.
             await self._engine_sleep(level=1)
+            await self._clear_pd_router_cache()
         elif self.rollout_mode == RolloutMode.STANDALONE:
             logger.info("skip sleep in standalone mode")
 
@@ -1115,6 +1184,7 @@ class vLLMHttpServer:
 
             await self.engine.reset_mm_cache()
             await self.engine.reset_encoder_cache()
+            await self._clear_pd_router_cache()
 
     @RLInsightLogger.trace_state_decorator(
         "release_kv_cache", state_lane_id=lambda self: ray.get_runtime_context().get_actor_name()

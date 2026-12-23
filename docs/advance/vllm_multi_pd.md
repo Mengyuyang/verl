@@ -1,6 +1,6 @@
 # Single-node vLLM multi-prefill / multi-decode rollout
 
-Last updated: 11/20/2026.
+Last updated: 12/22/2026.
 
 A PD replica contains `N` independent prefill engines and `M` independent decode engines. Every prefill can hand a request to any decode in its own replica. The complete group must fit on one physical node, with rollout DP=PP=1. The connectors remain GPU NIXL/Mooncake and Ascend MooncakeConnectorV1.
 
@@ -28,6 +28,35 @@ actor_rollout_ref:
 
 Supply the model, training configuration and resource pool as usual. The footprint is `N * P_TP + M * D_TP`. A null decode TP inherits prefill TP. Increasing engine counts does not provision additional devices automatically.
 
+### Decode peer selection
+
+Decode routing is an opt-in NPU feature. With the switch off, no policy configured, or `round_robin` selected, verl keeps its native per-P round-robin cursor without constructing a router, maintaining reservations, or discovering decode HTTP addresses. Set the switch, a built-in policy, and optional selector arguments in the existing rollout extension block when D selection should be load-, session-, or cache-aware:
+
+```yaml
+rollout:
+  disaggregation:
+    enabled: true
+  custom:
+    pd_decode_router_enabled: true
+    pd_decode_router_policy: session_sticky
+    pd_decode_router_kwargs:
+      inflight_token_budget: 2000000
+```
+
+The built-in policies are `random`, `least_load`, `power_of_two`, `consistent_hash`, `rendezvous_hash`, `cache_aware`, and `session_sticky`. They are implemented as separate modules under `verl/workers/rollout/pd_router/`; adding a strategy file with `@register_decode_policy("name")` makes it discoverable as a built-in policy. Policy arguments are passed directly to the selector constructor. Invalid policies, invalid options, actor initialization failures, and runtime router RPC failures are logged and fall back to native round-robin. The switch is ignored on non-NPU devices.
+
+| Policy | Selection behavior |
+| --- | --- |
+| `random` | Uniform random candidate |
+| `least_load` / `power_of_two` | Sample candidates and choose the fewest local in-flight calls |
+| `consistent_hash` / `rendezvous_hash` | Stable session-key hashing |
+| `cache_aware` | Local token-prefix affinity with an in-flight imbalance fallback |
+| `session_sticky` | Session affinity with optional KV, waiting-queue, and prompt-token pressure guards |
+
+Each prefill server owns a dedicated Ray router actor, keeping selector computation and metrics sampling off the vLLM server event loop. The router reserves D before prefill, so load and prompt-token accounting cover the complete P-to-D call. Each active call has a unique `reservation_id`; completion, prefill abort/failure, and cancellation release that exact reservation, including out-of-order completion in one session. If the P-side waiter is cancelled while remote decode continues, background cleanup retains the reservation until decode settles. Cache invalidation on wake, sleep, and `clear_kv_cache` resets selector affinity while preserving active accounting; a failed cache reset disables the actor and new requests use native round-robin.
+
+This state is replica-local and per P. There is no shared cross-P decode-load ledger, so multiple prefills can still select the same decode engine concurrently. `session_sticky` reads `/metrics` from decode HTTP endpoints on a background thread; missing or stale metrics fall back to local token accounting. The feature does not claim improved cache hit rate or throughput without workload measurements.
+
 | Group-local worker ranks | Engine | TP ranks | Trainer IPC base rank |
 | --- | --- | --- | --- |
 | 0–3 | P0 | 0–3 | 0 |
@@ -49,8 +78,8 @@ Agent / Gateway -> LLMServerClient -> existing global request router
 
 1. `RolloutReplica.get_request_server_endpoints()` returns the ordinary single entry; the PD override returns every P address/handle collected during launch. `LLMServerManager` registers these in the existing router. D engines are not direct generation entries. Obtain PD addresses through the endpoint methods; the inherited single `server_address` property is not populated for PD. The legacy `server_handle` property still refers to P0.
 2. With the default global router, an existing routing key stays on its P while the affinity entry is valid; new keys choose a least-inflight entry. `full_determinism` or a configured router can change this policy. The inflight count covers the complete P-to-D call, not just prefill computation.
-3. Each P receives all D peers in its group. It selects D, computes local prefill, and passes KV transfer metadata to D through `_pd_dispatch()`. The metadata identifies the originating P; the connector transfers the KV data. Results return through P and the client. The disposable one-token P leg ignores EOS without changing D's sampling parameters. An aborted P leg returns directly without attempting decode.
-4. Each P selects D engines with its own round-robin cursor. This revision does not load a configurable D selector or maintain D reservation accounting. Multiple P engines can select the same D concurrently; load-aware, session-aware and cache-aware D scheduling are deferred to a separate change. The existing outer request router still selects P entries.
+3. Each P receives all D peers in its group. It computes local prefill and passes KV transfer metadata to D through `_pd_dispatch()`. The metadata identifies the originating P; the connector transfers the KV data. Results return through P and the client. The disposable one-token P leg ignores EOS without changing D's sampling parameters. An aborted P leg returns directly without acquiring a D reservation or attempting decode.
+4. Each P selects D engines with its own configured built-in policy. `round_robin` uses the original cursor; configured policies reserve the chosen peer before prefill and release the exact reservation on completion, failure, or cancellation. The existing outer request router still selects P entries.
 
 ## Weight synchronization and lifecycle
 
@@ -82,4 +111,4 @@ Automatic monitoring includes all P/D. Multi-P RL-Insight labels are `0-prefill0
 
 ## Validation scope
 
-CPU contracts execute production Python methods with fake Ray boundaries: 1P3D, 2P2D, 3P1D, asymmetric TP, all-rank sender/receiver mapping across two groups, endpoint discovery, independent ports, role-config isolation and sleep ordering/failure. They do not start vLLM engines, transfer native KV, or establish GPU/Ascend correctness or performance. Complete an on-device smoke run, weight-update/sleep cycle and generation check with a compatible backend stack before relying on a deployment.
+CPU contracts execute production Python methods with fake Ray boundaries: 1P3D, 2P2D, 3P1D, asymmetric TP, all-rank sender/receiver mapping across two groups, endpoint discovery, independent ports, role-config isolation, sleep ordering/failure, built-in router policies, reservation accounting, and cache-invalidation reset. They do not start vLLM engines, transfer native KV, or establish GPU/Ascend correctness or performance. Complete an on-device smoke run, weight-update/sleep cycle and generation check with a compatible backend stack before relying on a deployment.

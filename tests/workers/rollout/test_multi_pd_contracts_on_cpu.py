@@ -35,7 +35,7 @@ def test_aborted_prefill_still_skips_decode(reason):
     peer = SimpleNamespace(generate=SimpleNamespace(remote=decode))
     result = SimpleNamespace(stop_reason=reason, extra_fields={})
     stub = SimpleNamespace(
-        _select_decode_peer=Mock(return_value=peer),
+        _select_decode_peer_for_dispatch=AsyncMock(return_value=peer),
         _disaggregation_kv_transfer_config={"kv_connector": "MooncakeConnectorV1"},
         _build_pd_decode_kv_params=Mock(side_effect=AssertionError("no completed handoff")),
         generate=AsyncMock(return_value=result),
