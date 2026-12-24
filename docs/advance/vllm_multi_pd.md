@@ -1,6 +1,6 @@
 # Single-node vLLM multi-prefill / multi-decode rollout
 
-Last updated: 12/22/2026.
+Last updated: 12/24/2026.
 
 A PD replica contains `N` independent prefill engines and `M` independent decode engines. Every prefill can hand a request to any decode in its own replica. The complete group must fit on one physical node, with rollout DP=PP=1. The connectors remain GPU NIXL/Mooncake and Ascend MooncakeConnectorV1.
 
@@ -28,9 +28,20 @@ actor_rollout_ref:
 
 Supply the model, training configuration and resource pool as usual. The footprint is `N * P_TP + M * D_TP`. A null decode TP inherits prefill TP. Increasing engine counts does not provision additional devices automatically.
 
+| Group-local worker ranks | Engine | TP ranks | Trainer IPC base rank |
+| --- | --- | --- | --- |
+| 0–3 | P0 | 0–3 | 0 |
+| 4–7 | P1 | 0–3 | 4 |
+| 8–11 | D0 | 0–3 | 8 |
+| 12–15 | D1 | 0–3 | 12 |
+
+`vLLMPDReplica.launch_servers()` slices workers in this order and creates distinct engine IDs and side-channel ports. It checks that the group's workers share a node. Ascend reserves only the P/D per-TP `kv_port` ranges, without an extra bootstrap range or bootstrap environment override; MooncakeConnectorV1 uses those KV handshake endpoints. GPU Mooncake keeps each P's bootstrap endpoint on that P's assigned port. Reserved ports still have a release-to-bind race window; this is not a cross-job port lease.
+
 ### Decode peer selection
 
-Decode routing is an opt-in NPU feature. With the switch off, no policy configured, or `round_robin` selected, verl keeps its native per-P round-robin cursor without constructing a router, maintaining reservations, or discovering decode HTTP addresses. Set the switch, a built-in policy, and optional selector arguments in the existing rollout extension block when D selection should be load-, session-, or cache-aware:
+All vLLM P-to-D policies live in `verl/workers/rollout/vllm/router/`. Each P uses a local `round_robin` cursor by default and for fallback. This path needs no Ray router actor, reservations, or decode HTTP address discovery. It also applies when routing is disabled, no policy is set, or the device is not an NPU.
+
+On NPU, enable an optional policy in the rollout extension block.
 
 ```yaml
 rollout:
@@ -43,28 +54,20 @@ rollout:
       inflight_token_budget: 2000000
 ```
 
-The built-in policies are `random`, `least_load`, `power_of_two`, `consistent_hash`, `rendezvous_hash`, `cache_aware`, and `session_sticky`. They are implemented as separate modules under `verl/workers/rollout/pd_router/`; adding a strategy file with `@register_decode_policy("name")` makes it discoverable as a built-in policy. Policy arguments are passed directly to the selector constructor. Invalid policies, invalid options, actor initialization failures, and runtime router RPC failures are logged and fall back to native round-robin. The switch is ignored on non-NPU devices.
+The selector constructor receives `pd_decode_router_kwargs`. To add an actor policy, register it with `@register_decode_policy("name")` in a strategy module. Invalid policies or options, actor startup failures, and router RPC failures are logged and trigger local round-robin fallback.
 
 | Policy | Selection behavior |
 | --- | --- |
+| `round_robin` | Cycle through D peers locally on each P (default and fallback) |
 | `random` | Uniform random candidate |
 | `least_load` / `power_of_two` | Sample candidates and choose the fewest local in-flight calls |
 | `consistent_hash` / `rendezvous_hash` | Stable session-key hashing |
 | `cache_aware` | Local token-prefix affinity with an in-flight imbalance fallback |
 | `session_sticky` | Session affinity with optional KV, waiting-queue, and prompt-token pressure guards |
 
-Each prefill server owns a dedicated Ray router actor, keeping selector computation and metrics sampling off the vLLM server event loop. The router reserves D before prefill, so load and prompt-token accounting cover the complete P-to-D call. Each active call has a unique `reservation_id`; completion, prefill abort/failure, and cancellation release that exact reservation, including out-of-order completion in one session. If the P-side waiter is cancelled while remote decode continues, background cleanup retains the reservation until decode settles. Cache invalidation on wake, sleep, and `clear_kv_cache` resets selector affinity while preserving active accounting; a failed cache reset disables the actor and new requests use native round-robin.
+For policies other than `round_robin`, each P runs a dedicated Ray router actor. It reserves D before prefill so load and prompt-token accounting cover the complete P-to-D call. Each call has a unique `reservation_id`. Completion, prefill abort or failure, and cancellation release that exact reservation, even when calls finish out of order. If the P-side waiter is cancelled while remote decode continues, background cleanup retains the reservation until decode settles. Cache invalidation on wake, sleep, and `clear_kv_cache` resets selector affinity while preserving active accounting. A failed router cache reset switches new requests to local round-robin.
 
 This state is replica-local and per P. There is no shared cross-P decode-load ledger, so multiple prefills can still select the same decode engine concurrently. `session_sticky` reads `/metrics` from decode HTTP endpoints on a background thread; missing or stale metrics fall back to local token accounting. The feature does not claim improved cache hit rate or throughput without workload measurements.
-
-| Group-local worker ranks | Engine | TP ranks | Trainer IPC base rank |
-| --- | --- | --- | --- |
-| 0–3 | P0 | 0–3 | 0 |
-| 4–7 | P1 | 0–3 | 4 |
-| 8–11 | D0 | 0–3 | 8 |
-| 12–15 | D1 | 0–3 | 12 |
-
-`vLLMPDReplica.launch_servers()` slices workers in this order and creates distinct engine IDs and side-channel ports. It checks that the group's workers share a node. Ascend reserves only the P/D per-TP `kv_port` ranges, without an extra bootstrap range or bootstrap environment override; MooncakeConnectorV1 uses those KV handshake endpoints. GPU Mooncake keeps each P's bootstrap endpoint on that P's assigned port. Reserved ports still have a release-to-bind race window; this is not a cross-job port lease.
 
 ## Request path
 
@@ -78,8 +81,8 @@ Agent / Gateway -> LLMServerClient -> existing global request router
 
 1. `RolloutReplica.get_request_server_endpoints()` returns the ordinary single entry; the PD override returns every P address/handle collected during launch. `LLMServerManager` registers these in the existing router. D engines are not direct generation entries. Obtain PD addresses through the endpoint methods; the inherited single `server_address` property is not populated for PD. The legacy `server_handle` property still refers to P0.
 2. With the default global router, an existing routing key stays on its P while the affinity entry is valid; new keys choose a least-inflight entry. `full_determinism` or a configured router can change this policy. The inflight count covers the complete P-to-D call, not just prefill computation.
-3. Each P receives all D peers in its group. It computes local prefill and passes KV transfer metadata to D through `_pd_dispatch()`. The metadata identifies the originating P; the connector transfers the KV data. Results return through P and the client. The disposable one-token P leg ignores EOS without changing D's sampling parameters. An aborted P leg returns directly without acquiring a D reservation or attempting decode.
-4. Each P selects D engines with its own configured built-in policy. `round_robin` uses the original cursor; configured policies reserve the chosen peer before prefill and release the exact reservation on completion, failure, or cancellation. The existing outer request router still selects P entries.
+3. Each P selects a D peer from its group before prefill. Local round-robin requires no reservation. Actor policies reserve the selected peer. If prefill aborts, P releases any reservation and returns without attempting decode.
+4. The disposable one-token P leg ignores EOS without changing D's sampling parameters. After successful prefill, `_pd_dispatch()` passes KV transfer metadata identifying the originating P to D. The connector transfers the KV data. Results return through P and the client.
 
 ## Weight synchronization and lifecycle
 

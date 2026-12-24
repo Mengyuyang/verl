@@ -413,10 +413,8 @@ def test_pd_replica_init_requires_disaggregation_enabled(patched_replica_cls):
 # ---------------------------------------------------------------------------
 # vLLMHttpServer PD dispatch (Phase 2)
 #
-# We only need a minimal stub that carries the dispatch state — neither the
-# real engine nor a Ray cluster. ``_select_decode_peer`` and ``_pd_dispatch``
-# are unbound methods on vLLMHttpServer; the stub supplies the few attributes
-# they read.
+# Exercise the real local router client without an engine or a Ray cluster.
+# The stub supplies the remaining state for vLLMHttpServer._pd_dispatch.
 # ---------------------------------------------------------------------------
 
 
@@ -424,10 +422,10 @@ class _DispatchStub:
     """Minimal vLLMHttpServer-like instance for unbound-method tests."""
 
     def __init__(self, decode_peers, role="prefill", connector="NixlConnector"):
+        from verl.workers.rollout.vllm.router import PDDecodeRouterClient
+
         self._disaggregation_role = role
-        self._pd_decode_peers = list(decode_peers)
-        self._pd_router_client = None
-        self._pd_peer_idx = 0
+        self._pd_router_client = PDDecodeRouterClient(decode_peers)
         # Used by _pd_dispatch to branch between NIXL (read kv_transfer_params
         # back from prefill) and Mooncake (construct it locally from prefill
         # engine_id + bootstrap addr).
@@ -435,16 +433,6 @@ class _DispatchStub:
         self._pd_prefill_engine_id = "eid-prefill"
         self._pd_prefill_side_channel_host = "127.0.0.1"
         self._pd_prefill_side_channel_port = 5559
-
-    def _select_decode_peer(self):
-        from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
-
-        return vLLMHttpServer._select_decode_peer(self)
-
-    async def _select_decode_peer_for_dispatch(self, routing_key, prompt_ids):
-        from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
-
-        return await vLLMHttpServer._select_decode_peer_for_dispatch(self, routing_key, prompt_ids)
 
     def _build_pd_decode_kv_params(self, prefill_out, connector, transfer_id, request_id):
         from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
@@ -465,19 +453,18 @@ def _import_http_server():
     return vLLMHttpServer
 
 
+async def _select_decode_peers(decode_peers, count):
+    client = _DispatchStub(decode_peers)._pd_router_client
+    return [await client.select_for_dispatch(f"req-{i}", [1, 2]) for i in range(count)]
+
+
 def test_select_decode_peer_round_robin_cycles():
-    server_cls = _import_http_server()
-    stub = _DispatchStub(decode_peers=["peer0", "peer1", "peer2"])
-    picks = [server_cls._select_decode_peer(stub) for _ in range(7)]
+    picks = asyncio.run(_select_decode_peers(["peer0", "peer1", "peer2"], 7))
     assert picks == ["peer0", "peer1", "peer2", "peer0", "peer1", "peer2", "peer0"]
-    # Internal counter advances exactly once per call.
-    assert stub._pd_peer_idx == 7
 
 
 def test_select_decode_peer_single_peer_returns_same():
-    server_cls = _import_http_server()
-    stub = _DispatchStub(decode_peers=["only_peer"])
-    assert all(server_cls._select_decode_peer(stub) == "only_peer" for _ in range(5))
+    assert asyncio.run(_select_decode_peers(["only_peer"], 5)) == ["only_peer"] * 5
 
 
 def test_select_decode_peer_distribution_balanced_at_32_with_3_peers():
@@ -485,9 +472,7 @@ def test_select_decode_peer_distribution_balanced_at_32_with_3_peers():
     across 3 decode peers land in an exact (floor, ceil) split of (10, 11),
     spread of 1. Catches accidental drift away from strict cycle (e.g., a
     future change that randomizes for cache-locality but loses balance)."""
-    server_cls = _import_http_server()
-    stub = _DispatchStub(decode_peers=["peer0", "peer1", "peer2"])
-    counts = Counter(server_cls._select_decode_peer(stub) for _ in range(32))
+    counts = Counter(asyncio.run(_select_decode_peers(["peer0", "peer1", "peer2"], 32)))
     assert sorted(counts.values()) == [10, 11, 11], (
         f"expected (10, 11, 11) hit counts under strict round-robin, got {dict(counts)}"
     )

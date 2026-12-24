@@ -30,6 +30,7 @@ from .least_load import LeastLoadDecodeSelector
 from .random import RandomDecodeSelector
 from .registry import discover_builtin_policies
 from .rendezvous_hash import RendezvousHashDecodeSelector
+from .round_robin import RoundRobinDecodeSelector
 from .router import PDDecodeRouter
 from .session_sticky import SessionStickyDecodeSelector
 
@@ -46,6 +47,7 @@ __all__ = [
     "LeastLoadDecodeSelector",
     "RandomDecodeSelector",
     "RendezvousHashDecodeSelector",
+    "RoundRobinDecodeSelector",
     "SessionStickyDecodeSelector",
     "create_pd_decode_router_actor",
     "create_pd_decode_router_client",

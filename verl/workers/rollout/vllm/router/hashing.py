@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+
 def _murmur_hash_64a(key: bytes, seed: int = 4193360111) -> int:
     mask = (1 << 64) - 1
     multiplier = 0xC6A4A7935BD1E995

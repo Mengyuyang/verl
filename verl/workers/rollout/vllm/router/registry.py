@@ -58,7 +58,5 @@ def create_decode_selector(policy: str, **selector_kwargs: Any) -> Any:
     discover_builtin_policies()
     selector_cls = _SELECTORS.get(policy)
     if selector_cls is None:
-        raise ValueError(
-            f"Unknown PD decode router policy {policy!r}; expected one of {tuple(sorted(_SELECTORS))}"
-        )
+        raise ValueError(f"Unknown PD decode router policy {policy!r}; expected one of {tuple(sorted(_SELECTORS))}")
     return selector_cls(**selector_kwargs)

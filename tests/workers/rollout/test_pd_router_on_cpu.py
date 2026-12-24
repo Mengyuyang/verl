@@ -17,14 +17,18 @@ import asyncio
 import sys
 import types
 import unittest
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
-from verl.workers.rollout.pd_router import (
+from verl.workers.rollout.vllm.router import (
     PD_DECODE_ROUTER_POLICIES,
     PDDecodeRouter,
     PDDecodeRouterClient,
     create_pd_decode_router_actor,
+    create_pd_decode_router_client,
     pd_dispatch_scope,
+)
+from verl.workers.rollout.vllm.router import (
+    client as router_client,
 )
 
 
@@ -34,6 +38,80 @@ class _NoPressure:
 
     def snapshot(self, key):
         return None
+
+
+class TestDecodeRouterSetup(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def peer(address):
+        return types.SimpleNamespace(get_server_address=types.SimpleNamespace(remote=AsyncMock(return_value=address)))
+
+    async def test_default_and_disabled_routing_stay_local_per_prefill(self):
+        peers = [self.peer(("::1", 8001)), self.peer(("10.0.0.2", 8002))]
+        enabled = {"pd_decode_router_enabled": True}
+        cases = [
+            (None, "npu"),
+            ({"pd_decode_router_policy": "least_load"}, "npu"),
+            (enabled, "npu"),
+            ({**enabled, "pd_decode_router_policy": "round_robin"}, "npu"),
+            ({**enabled, "pd_decode_router_policy": "least_load"}, "cuda"),
+        ]
+        with patch.object(router_client, "create_pd_decode_router_actor") as make_actor:
+            for custom, device in cases:
+                with self.subTest(custom=custom, device=device):
+                    first = await create_pd_decode_router_client(peers, custom, device=device)
+                    second = await create_pd_decode_router_client(peers, custom, device=device)
+                    self.assertFalse(first.active)
+                    self.assertIs(await first.select_for_dispatch("s", []), peers[0])
+                    await first.clear_cache()
+                    self.assertIs(await first.select_for_dispatch("s", []), peers[1])
+                    self.assertIs(await second.select_for_dispatch("s", []), peers[0])
+                    self.assertIs(await first.select_for_dispatch("s", []), peers[0])
+            make_actor.assert_not_called()
+        for peer in peers:
+            peer.get_server_address.remote.assert_not_called()
+
+    async def test_npu_actor_receives_discovered_servers_and_policy_options(self):
+        peers = [self.peer(("::1", 8001)), self.peer(("10.0.0.2", 8002))]
+        servers = {"http://[::1]:8001": peers[0], "http://10.0.0.2:8002": peers[1]}
+        actor = types.SimpleNamespace(
+            get_all_servers=types.SimpleNamespace(remote=AsyncMock(return_value=list(servers)))
+        )
+        custom = {
+            "pd_decode_router_enabled": True,
+            "pd_decode_router_policy": "session_sticky",
+            "pd_decode_router_kwargs": {"inflight_token_budget": 4096},
+        }
+        with patch.object(router_client, "create_pd_decode_router_actor", return_value=actor) as make_actor:
+            client = await create_pd_decode_router_client(peers, custom, device="npu")
+        self.assertTrue(client.active)
+        make_actor.assert_called_once_with(servers, "session_sticky", inflight_token_budget=4096)
+        actor.get_all_servers.remote.assert_awaited_once_with()
+
+    async def test_setup_failures_use_all_original_peers(self):
+        custom = {"pd_decode_router_enabled": True, "pd_decode_router_policy": "least_load"}
+        for failure in ("discovery", "duplicate", "constructor", "startup", "wrong_pool"):
+            with self.subTest(failure=failure):
+                peers = [self.peer(("::1", 8001)), self.peer(("::1", 8002))]
+                with patch.object(router_client, "create_pd_decode_router_actor") as make_actor:
+                    if failure == "discovery":
+                        peers[0].get_server_address.remote.side_effect = RuntimeError("discovery failed")
+                    elif failure == "duplicate":
+                        peers[1].get_server_address.remote.return_value = ("::1", 8001)
+                    elif failure == "constructor":
+                        make_actor.side_effect = ValueError("invalid policy options")
+                    elif failure == "startup":
+                        make_actor.return_value.get_all_servers.remote = AsyncMock(
+                            side_effect=RuntimeError("actor died")
+                        )
+                    else:
+                        make_actor.return_value.get_all_servers.remote = AsyncMock(return_value=["unknown"])
+                    client = await create_pd_decode_router_client(peers, custom, device="npu")
+                    if failure in ("discovery", "duplicate"):
+                        make_actor.assert_not_called()
+                    else:
+                        make_actor.assert_called_once()
+                self.assertFalse(client.active)
+                self.assertEqual([await client.select_for_dispatch("s", []) for _ in range(3)], [*peers, peers[0]])
 
 
 class TestPDDecodeRouter(unittest.TestCase):
@@ -102,13 +180,7 @@ class TestPDDecodeRouter(unittest.TestCase):
                 acquire_server=types.SimpleNamespace(remote=acquire),
                 release_server=types.SimpleNamespace(remote=release),
             )
-            client = PDDecodeRouterClient(
-                router,
-                acquire_fields=("prompt_ids", "reservation_id"),
-                release_fields=("reservation_id",),
-                peer_ids={"d1"},
-                fallback=Mock(side_effect=AssertionError("unexpected fallback")),
-            )
+            client = PDDecodeRouterClient([peer], router=router, peer_ids={"d1"})
 
             class Server:
                 _pd_router_client = client
@@ -143,14 +215,7 @@ class TestPDDecodeRouter(unittest.TestCase):
                 acquire_server=types.SimpleNamespace(remote=acquire),
                 release_server=types.SimpleNamespace(remote=AsyncMock()),
             )
-            fallback = Mock(return_value=native_peer)
-            client = PDDecodeRouterClient(
-                router,
-                acquire_fields=("prompt_ids", "reservation_id"),
-                release_fields=("reservation_id",),
-                peer_ids={"d1"},
-                fallback=fallback,
-            )
+            client = PDDecodeRouterClient([native_peer, decode_peer], router=router, peer_ids={"d1", "d2"})
 
             class Server:
                 _pd_router_client = client
@@ -160,12 +225,61 @@ class TestPDDecodeRouter(unittest.TestCase):
                     return await client.select_for_dispatch("session", [1])
 
             self.assertIs(await Server().dispatch(), native_peer)
-            fallback.assert_called_once_with()
             self.assertFalse(client.active)
+            self.assertIs(await Server().dispatch(), decode_peer)
+            self.assertIs(await Server().dispatch(), native_peer)
+            acquire.assert_awaited_once()
+            if failure == "unknown_server":
+                router.release_server.remote.assert_awaited_once_with(
+                    server_id="unknown", reservation_id=acquire.await_args.kwargs["reservation_id"]
+                )
+            else:
+                router.release_server.remote.assert_not_called()
 
         for failure in ("acquire_error", "unknown_server"):
             with self.subTest(failure=failure):
                 asyncio.run(run_case(failure))
+
+    def test_prefill_abort_releases_reservation_and_preserves_cancellation_during_cleanup(self):
+        async def scenario(cancel):
+            releasing, finish = asyncio.Event(), asyncio.Event()
+
+            async def release(**kwargs):
+                releasing.set()
+                await finish.wait()
+
+            peer = types.SimpleNamespace(generate=types.SimpleNamespace(remote=AsyncMock()))
+            actor = types.SimpleNamespace(
+                acquire_server=types.SimpleNamespace(remote=AsyncMock(return_value=("d1", peer))),
+                release_server=types.SimpleNamespace(remote=AsyncMock(side_effect=release)),
+            )
+
+            class Server:
+                _pd_router_client = PDDecodeRouterClient([peer], router=actor, peer_ids={"d1"})
+
+                @pd_dispatch_scope
+                async def dispatch(self):
+                    await self._pd_router_client.select_for_dispatch("s", [1])
+                    return "aborted"
+
+            task = asyncio.create_task(Server().dispatch())
+            await asyncio.wait_for(releasing.wait(), timeout=5)
+            if cancel:
+                task.cancel()
+            finish.set()
+            if cancel:
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            else:
+                self.assertEqual(await task, "aborted")
+            peer.generate.remote.assert_not_called()
+            actor.release_server.remote.assert_awaited_once_with(
+                server_id="d1", reservation_id=actor.acquire_server.remote.await_args.kwargs["reservation_id"]
+            )
+
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                asyncio.run(scenario(cancel))
 
     def test_client_cancellation_keeps_reservation_until_remote_decode_settles(self):
         async def scenario():
@@ -183,13 +297,7 @@ class TestPDDecodeRouter(unittest.TestCase):
                 acquire_server=types.SimpleNamespace(remote=AsyncMock(return_value=("d1", peer))),
                 release_server=types.SimpleNamespace(remote=release),
             )
-            client = PDDecodeRouterClient(
-                router,
-                acquire_fields=("prompt_ids", "reservation_id"),
-                release_fields=("reservation_id",),
-                peer_ids={"d1"},
-                fallback=Mock(side_effect=AssertionError("unexpected fallback")),
-            )
+            client = PDDecodeRouterClient([peer], router=router, peer_ids={"d1"})
 
             class Server:
                 _pd_router_client = client
@@ -220,13 +328,7 @@ class TestPDDecodeRouter(unittest.TestCase):
                 acquire_server=types.SimpleNamespace(remote=AsyncMock(return_value=("d1", peer))),
                 release_server=types.SimpleNamespace(remote=AsyncMock()),
             )
-            client = PDDecodeRouterClient(
-                router,
-                acquire_fields=("prompt_ids", "reservation_id"),
-                release_fields=("reservation_id",),
-                peer_ids={"d1"},
-                fallback=Mock(side_effect=AssertionError("unexpected fallback")),
-            )
+            client = PDDecodeRouterClient([peer], router=router, peer_ids={"d1"})
             client._release_reservation = AsyncMock(side_effect=RuntimeError("cleanup bug"))
 
             class Server:
@@ -247,13 +349,7 @@ class TestPDDecodeRouter(unittest.TestCase):
                 release_server=types.SimpleNamespace(remote=AsyncMock(side_effect=RuntimeError("release failed"))),
                 clear_sticky_cache=types.SimpleNamespace(remote=AsyncMock(side_effect=RuntimeError("clear failed"))),
             )
-            client = PDDecodeRouterClient(
-                router,
-                acquire_fields=("prompt_ids", "reservation_id"),
-                release_fields=("reservation_id",),
-                peer_ids={"d1"},
-                fallback=Mock(return_value="native"),
-            )
+            client = PDDecodeRouterClient(["native"], router=router, peer_ids={"d1"})
             await client._release_reservation(router, "d1", {"reservation_id": "reservation"}, None)
             self.assertFalse(client.active)
             self.assertEqual(await client.select_for_dispatch("session", [1]), "native")
@@ -274,6 +370,7 @@ class TestPDDecodeRouter(unittest.TestCase):
         self.assertEqual(
             set(PD_DECODE_ROUTER_POLICIES),
             {
+                "round_robin",
                 "random",
                 "least_load",
                 "power_of_two",
@@ -284,6 +381,7 @@ class TestPDDecodeRouter(unittest.TestCase):
             },
         )
         expected_selectors = {
+            "round_robin": "RoundRobinDecodeSelector",
             "random": "RandomDecodeSelector",
             "least_load": "LeastLoadDecodeSelector",
             "power_of_two": "LeastLoadDecodeSelector",

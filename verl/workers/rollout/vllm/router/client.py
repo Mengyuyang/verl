@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Async client and cancellation-safe dispatch scope for the optional PD router actor."""
+"""Select a decode peer locally or reserve it through a per-prefill Ray actor."""
 
 from __future__ import annotations
 
@@ -20,11 +20,12 @@ import asyncio
 import functools
 import logging
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextvars import ContextVar
 from types import SimpleNamespace
-from typing import Any, Sequence
+from typing import Any
 
+from .round_robin import RoundRobinDecodeSelector
 from .router import PDDecodeRouter
 
 logger = logging.getLogger(__name__)
@@ -60,33 +61,37 @@ def pd_dispatch_scope(method):
                     except Exception:
                         logger.warning("PD decode router dispatch cleanup failed", exc_info=True)
                         break
-        if cancelled is not None:
-            raise cancelled
+            if cancelled is not None:
+                raise cancelled
 
     return wrapped
 
 
 class PDDecodeRouterClient:
-    """Async client for one optional router actor, with native round-robin fallback."""
+    """One local round-robin cursor per P, optionally fronted by a router actor."""
 
     def __init__(
         self,
-        router: Any,
-        acquire_fields: Sequence[str],
-        release_fields: Sequence[str],
-        peer_ids: set[str],
-        fallback: Callable[[], Any],
+        decode_peers: Sequence[Any],
+        *,
+        router: Any = None,
+        peer_ids: Collection[str] = (),
     ) -> None:
+        if not decode_peers:
+            raise ValueError("at least one decode peer is required")
+        self._peers = tuple(decode_peers)
+        self._round_robin = RoundRobinDecodeSelector()
         self._router = router
-        self._acquire_fields = tuple(acquire_fields)
-        self._release_fields = tuple(release_fields)
         self._peer_ids = set(peer_ids)
-        self._fallback = fallback
         self._cleanup_tasks: set[asyncio.Task[Any]] = set()
 
     @property
     def active(self) -> bool:
+        """Only an active actor needs a dispatch reservation and cleanup scope."""
         return self._router is not None
+
+    def _select_local(self) -> Any:
+        return self._round_robin.select({}, self._peers)
 
     async def _release_reservation(
         self,
@@ -110,13 +115,9 @@ class PDDecodeRouterClient:
         """Reserve a routed decode peer before prefill, falling back to native round-robin on failure."""
         router = self._router
         if router is None:
-            return self._fallback()
+            return self._select_local()
 
         reservation_id = uuid.uuid4().hex
-        acquire_fields = {
-            "prompt_ids": list(prompt_ids),
-            "reservation_id": reservation_id,
-        }
         release_fields = {"reservation_id": reservation_id}
         state: dict[str, Any] = {"acquire": None, "decode": None}
 
@@ -141,7 +142,8 @@ class PDDecodeRouterClient:
             acquire = asyncio.ensure_future(
                 router.acquire_server.remote(
                     request_id=routing_key,
-                    **{name: value for name, value in acquire_fields.items() if name in self._acquire_fields},
+                    prompt_ids=prompt_ids,
+                    reservation_id=reservation_id,
                 )
             )
             state["acquire"] = acquire
@@ -152,7 +154,7 @@ class PDDecodeRouterClient:
         except Exception as exc:
             self._router = None
             logger.warning("PD decode router acquire failed (%s); switching this P to native round-robin.", exc)
-            return self._fallback()
+            return self._select_local()
 
         if server_id not in self._peer_ids:
             self._router = None
@@ -160,7 +162,7 @@ class PDDecodeRouterClient:
                 "Decode router returned unknown server %r; switching this P to native round-robin.",
                 server_id,
             )
-            return self._fallback()
+            return self._select_local()
 
         async def remote(*args: Any, **kwargs: Any) -> Any:
             decode_task = asyncio.ensure_future(peer.generate.remote(*args, **kwargs))
@@ -192,22 +194,36 @@ def create_pd_decode_router_actor(servers: dict[str, Any], policy: str, **select
 
 
 async def create_pd_decode_router_client(
-    servers: dict[str, Any],
-    policy: str,
+    decode_peers: Sequence[Any],
+    custom: Mapping[str, Any] | None,
     *,
-    fallback: Callable[[], Any],
-    **selector_kwargs: Any,
+    device: str,
 ) -> PDDecodeRouterClient:
-    """Create and validate the optional router actor and its async client."""
-    router = create_pd_decode_router_actor(servers, policy, **selector_kwargs)
-    acquire_fields, release_fields = await asyncio.gather(
-        router.require_acquire_fields.remote(),
-        router.require_release_fields.remote(),
-    )
-    return PDDecodeRouterClient(
-        router,
-        acquire_fields=acquire_fields,
-        release_fields=release_fields,
-        peer_ids=set(servers),
-        fallback=fallback,
-    )
+    """Use local rotation unless an NPU policy needs an actor and HTTP addresses."""
+    custom = custom or {}
+    policy = custom.get("pd_decode_router_policy")
+    if not custom.get("pd_decode_router_enabled", False) or not policy or policy == "round_robin":
+        return PDDecodeRouterClient(decode_peers)
+    if device != "npu":
+        logger.warning("PD decode router is only supported on NPU; keeping local round-robin")
+        return PDDecodeRouterClient(decode_peers)
+
+    try:
+        addresses = await asyncio.gather(*(peer.get_server_address.remote() for peer in decode_peers))
+        servers = {
+            (f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"): peer
+            for (host, port), peer in zip(addresses, decode_peers, strict=True)
+        }
+        if len(servers) != len(decode_peers):
+            raise ValueError("decode peers must have distinct server addresses")
+        options = dict(custom.get("pd_decode_router_kwargs") or {})
+        router = create_pd_decode_router_actor(servers, policy, **options)
+        # Ray constructs actors asynchronously. Check startup before routing the first request.
+        if set(await router.get_all_servers.remote()) != set(servers):
+            raise RuntimeError("PD decode router initialized with an unexpected server pool")
+    except Exception as exc:
+        logger.warning("PD decode router %r failed to initialize; keeping local round-robin: %s", policy, exc)
+        return PDDecodeRouterClient(decode_peers)
+
+    logger.info("PD decode router enabled: policy=%s, decode_candidates=%d", policy, len(servers))
+    return PDDecodeRouterClient(decode_peers, router=router, peer_ids=servers)

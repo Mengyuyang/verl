@@ -17,7 +17,7 @@ import random
 import types
 import unittest
 
-from verl.workers.rollout.pd_router import (
+from verl.workers.rollout.vllm.router import (
     CacheAwareDecodeSelector,
     ConsistentHashDecodeSelector,
     LeastLoadDecodeSelector,
