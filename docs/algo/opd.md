@@ -842,7 +842,7 @@ The returned scalar loss is what `engine.train_batch` backpropagates.
 - `verl/trainer/main_ppo.py` — passes the trainer’s teacher clients to `AgentLoopManagerTQ`
 - `verl/trainer/ppo/v1/trainer_base.py` — allocates `teacher_pool`, constructs `MultiTeacherModelManager`, and exposes teacher clients through `get_teacher_client()`
 - `verl/workers/rollout/llm_server.py` — `LLMServerClient` used for both student rollout and teacher logprob computation
-- `verl/workers/rollout/router.py` — pluggable router (`GlobalRequestLoadBalancer`, `get_router_handle`) selecting the backing server
+- `verl/workers/rollout/router/global_router.py` — pluggable router (`GlobalRequestLoadBalancer`, `get_router_handle`) selecting the backing server
 
 ### **Configuration Files**
 

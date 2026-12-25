@@ -45,6 +45,7 @@ from vllm.v1.metrics.loggers import PrometheusStatLogger
 
 from verl.plugin.platform import get_platform
 from verl.utils.distributed.device import (
+    get_device_name,
     get_resource_name,
     get_visible_devices_keyword,
     is_torch_npu_available,
@@ -61,6 +62,7 @@ from verl.utils.profiler import (
 from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
+from verl.workers.rollout.router.pd import PDDecodeRouterClient, create_pd_decode_router_client, pd_dispatch_scope
 from verl.workers.rollout.utils import (
     dedup_image_tokens,
     get_max_position_embeddings,
@@ -190,10 +192,9 @@ class vLLMHttpServer:
         self._disaggregation_role = disaggregation_role
         self._disaggregation_kv_transfer_config = disaggregation_kv_transfer_config
         # Filled by vLLMPDReplica.set_pd_peer for prefill-side routing.
-        self._pd_decode_peers: list[ActorHandle] = []
+        self._pd_router_client: Optional[PDDecodeRouterClient] = None
         self._pd_prefill_side_channel_port: Optional[int] = None
         self._pd_prefill_engine_id: Optional[str] = None
-        self._pd_peer_idx: int = 0
         self._placement_group = placement_group
 
         if placement_group is None:
@@ -372,7 +373,9 @@ class vLLMHttpServer:
             f"set_pd_peer must be called on the prefill server (got role={self._disaggregation_role!r})"
         )
         assert isinstance(decode_peers, list) and decode_peers, "decode_peers must be a non-empty list"
-        self._pd_decode_peers = list(decode_peers)
+        self._pd_router_client = await create_pd_decode_router_client(
+            decode_peers, self.config.custom, device=get_device_name()
+        )
         self._pd_prefill_side_channel_port = prefill_side_channel_port
         self._pd_prefill_engine_id = prefill_engine_id
 
@@ -703,7 +706,7 @@ class vLLMHttpServer:
             kv_transfer_params: vLLM KV-transfer payload for PD requests.
             session_id: Sticky caller id; turns of one session go to the same DP engine.
         """
-        if self._disaggregation_role == "prefill" and self._pd_decode_peers and kv_transfer_params is None:
+        if self._disaggregation_role == "prefill" and self._pd_router_client is not None and kv_transfer_params is None:
             return await self._pd_dispatch(
                 prompt_ids,
                 sampling_params,
@@ -943,11 +946,10 @@ class vLLMHttpServer:
         )
         return self._postprocess_output(output, final_res, sampling_params)
 
-    def _select_decode_peer(self) -> ActorHandle:
-        """Round-robin across decode peers."""
-        peer = self._pd_decode_peers[self._pd_peer_idx % len(self._pd_decode_peers)]
-        self._pd_peer_idx += 1
-        return peer
+    async def _clear_pd_router_cache(self) -> None:
+        client = self._pd_router_client
+        if client is not None:
+            await client.clear_cache()
 
     def _build_pd_decode_kv_params(
         self,
@@ -984,6 +986,7 @@ class vLLMHttpServer:
             return None
         return zlib.crc32(str(session_id).encode()) % dp_size
 
+    @pd_dispatch_scope
     async def _pd_dispatch(
         self,
         prompt_ids: list[int],
@@ -996,8 +999,8 @@ class vLLMHttpServer:
         priority: int = 0,
         session_id: Optional[str] = None,
     ) -> TokenOutput:
-        """Select a round-robin decode peer, run prefill, then dispatch decode."""
-        decode_peer = self._select_decode_peer()
+        """Select a decode peer, run prefill, then dispatch decode."""
+        decode_peer = await self._pd_router_client.select_for_dispatch(session_id or request_id, prompt_ids)
         connector = (self._disaggregation_kv_transfer_config or {}).get("kv_connector", "")
 
         # Prefill only materializes KV; discard its single generated token.
@@ -1078,9 +1081,11 @@ class vLLMHttpServer:
 
         if self.rollout_mode == RolloutMode.HYBRID:
             await self._sleep_hybrid()
+            await self._clear_pd_router_cache()
         elif self.rollout_mode == RolloutMode.COLOCATED:
             # A colocated teacher or reward server can wake without an actor weight upload.
             await self._engine_sleep(level=1)
+            await self._clear_pd_router_cache()
         elif self.rollout_mode == RolloutMode.STANDALONE:
             logger.info("skip sleep in standalone mode")
 
@@ -1105,6 +1110,7 @@ class vLLMHttpServer:
         # are unreachable through their old salt, so the store, which other replicas may
         # still be reading and writing, is left intact.
         await self.engine.reset_prefix_cache(reset_connector=self.config.external_kv_cache_invalidation == "reset")
+        await self._clear_pd_router_cache()
 
     @RLInsightLogger.trace_state_decorator(
         "clear_kv_cache", state_lane_id=lambda self: ray.get_runtime_context().get_actor_name()
