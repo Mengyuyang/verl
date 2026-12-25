@@ -422,7 +422,7 @@ class _DispatchStub:
     """Minimal vLLMHttpServer-like instance for unbound-method tests."""
 
     def __init__(self, decode_peers, role="prefill", connector="NixlConnector"):
-        from verl.workers.rollout.vllm.router import PDDecodeRouterClient
+        from verl.workers.rollout.router.pd import PDDecodeRouterClient
 
         self._disaggregation_role = role
         self._pd_router_client = PDDecodeRouterClient(decode_peers)

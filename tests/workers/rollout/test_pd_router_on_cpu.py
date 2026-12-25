@@ -19,7 +19,8 @@ import types
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from verl.workers.rollout.vllm.router import (
+from verl.workers.rollout.router import create_embedded_load_balancer
+from verl.workers.rollout.router.pd import (
     PD_DECODE_ROUTER_POLICIES,
     PDDecodeRouter,
     PDDecodeRouterClient,
@@ -27,7 +28,7 @@ from verl.workers.rollout.vllm.router import (
     create_pd_decode_router_client,
     pd_dispatch_scope,
 )
-from verl.workers.rollout.vllm.router import (
+from verl.workers.rollout.router.pd import (
     client as router_client,
 )
 
@@ -44,6 +45,23 @@ class TestDecodeRouterSetup(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     def peer(address):
         return types.SimpleNamespace(get_server_address=types.SimpleNamespace(remote=AsyncMock(return_value=address)))
+
+    async def test_global_session_affinity_and_per_prefill_rotation_are_independent(self):
+        peers = ["d0", "d1"]
+        balancer = create_embedded_load_balancer({key: PDDecodeRouterClient(peers) for key in ("p0", "p1")})
+        first_id, first = balancer.acquire_server("session-a")
+        other_id, other = balancer.acquire_server("session-b")
+        pinned_id, pinned = balancer.acquire_server("session-a")
+
+        self.assertNotEqual(first_id, other_id)
+        self.assertEqual(pinned_id, first_id)
+        self.assertIs(pinned, first)
+        self.assertEqual(await first.select_for_dispatch("session-a", []), "d0")
+        self.assertEqual(await other.select_for_dispatch("session-b", []), "d0")
+        self.assertEqual(await pinned.select_for_dispatch("session-a", []), "d1")
+        for server_id in (first_id, other_id, pinned_id):
+            balancer.release_server(server_id)
+        self.assertEqual(balancer.get_total_inflight(), 0)
 
     async def test_default_and_disabled_routing_stay_local_per_prefill(self):
         peers = [self.peer(("::1", 8001)), self.peer(("10.0.0.2", 8002))]

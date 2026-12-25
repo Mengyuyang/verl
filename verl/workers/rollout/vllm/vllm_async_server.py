@@ -62,6 +62,7 @@ from verl.utils.profiler import (
 from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
+from verl.workers.rollout.router.pd import PDDecodeRouterClient, create_pd_decode_router_client, pd_dispatch_scope
 from verl.workers.rollout.utils import (
     dedup_image_tokens,
     get_max_position_embeddings,
@@ -70,7 +71,6 @@ from verl.workers.rollout.utils import (
     run_uvicorn,
     warn_topk_logprob_budget,
 )
-from verl.workers.rollout.vllm.router import PDDecodeRouterClient, create_pd_decode_router_client, pd_dispatch_scope
 from verl.workers.rollout.vllm.utils.logprob_utils import (
     extract_response_topk_logprobs_with_coverage,
     extract_sampled_logprobs,

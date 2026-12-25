@@ -1,6 +1,6 @@
 # Single-node vLLM multi-prefill / multi-decode rollout
 
-Last updated: 12/24/2026.
+Last updated: 12/25/2026.
 
 A PD replica contains `N` independent prefill engines and `M` independent decode engines. Every prefill can hand a request to any decode in its own replica. The complete group must fit on one physical node, with rollout DP=PP=1. The connectors remain GPU NIXL/Mooncake and Ascend MooncakeConnectorV1.
 
@@ -39,7 +39,9 @@ Supply the model, training configuration and resource pool as usual. The footpri
 
 ### Decode peer selection
 
-All vLLM P-to-D policies live in `verl/workers/rollout/vllm/router/`. Each P uses a local `round_robin` cursor by default and for fallback. This path needs no Ray router actor, reservations, or decode HTTP address discovery. It also applies when routing is disabled, no policy is set, or the device is not an NPU.
+Both routing stages live in `verl/workers/rollout/router/`. The global router in `global_router.py` selects a prefill server (P). The policies in `pd/` let that P select a decode peer (D) within its own replica.
+
+Each P uses a local `round_robin` cursor by default and for fallback. This path needs no Ray router actor, reservations, or decode HTTP address discovery. It also applies when routing is disabled, no policy is set, or the device is not an NPU.
 
 On NPU, enable an optional policy in the rollout extension block.
 
